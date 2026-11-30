@@ -302,3 +302,29 @@ def test_from_env_exports_standard_otel_settings_without_softprobe_base_url(
     assert captured["headers"]["Authorization"] == "Bearer staging-key"
     assert captured["resource_attributes"]["deployment.environment.name"] == "staging"
     client.shutdown()
+
+
+def test_resolve_agent_name_from_env_and_mapping() -> None:
+    cfg_env = resolve_softprobe_config_from_env({
+        "INGESTION_KEY": "pk",
+        "OTEL_SERVICE_NAME": "travel-api",
+        "SOFTPROBE_AGENT_NAME": "concierge-agent",
+    })
+    assert cfg_env is not None
+    assert cfg_env["agent_name"] == "concierge-agent"
+    assert cfg_env["resource_attributes"]["agent.name"] == "concierge-agent"
+
+    cfg_attr = resolve_softprobe_config_from_env({
+        "INGESTION_KEY": "pk",
+        "OTEL_RESOURCE_ATTRIBUTES": "service.name=travel-api,agent.name=planner-agent",
+    })
+    assert cfg_attr is not None
+    assert cfg_attr["agent_name"] == "planner-agent"
+    assert cfg_attr["resource_attributes"]["agent.name"] == "planner-agent"
+
+    cfg_map = resolve_softprobe_config_from_mapping({
+        "ingestion_key": "pk",
+        "agent_name": "mapped-agent",
+    })
+    assert cfg_map["agent_name"] == "mapped-agent"
+    assert cfg_map["resource_attributes"]["agent.name"] == "mapped-agent"
