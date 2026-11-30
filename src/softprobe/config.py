@@ -4,7 +4,6 @@ import os
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-
 DEFAULT_THELAKE_BASE_URL = "https://explorer.softprobe.ai/api/thelake"
 
 
@@ -18,6 +17,7 @@ class ResolvedSoftprobeConfig(TypedDict, total=False):
     session_id: str
     user_id: str
     service_name: str
+    agent_name: str
 
 
 class MissingSoftprobeCredentialsError(ValueError):
@@ -151,6 +151,12 @@ def resolve_softprobe_config_from_env(
     )
     if service_name:
         attributes["service.name"] = service_name
+    agent_name = (
+        as_non_empty_string(source.get("SOFTPROBE_AGENT_NAME"))
+        or as_non_empty_string(attributes.get("agent.name"))
+    )
+    if agent_name:
+        attributes["agent.name"] = agent_name
     environment = (
         as_non_empty_string(attributes.get("deployment.environment.name"))
         or as_non_empty_string(source.get("SOFTPROBE_ENVIRONMENT"))
@@ -168,6 +174,8 @@ def resolve_softprobe_config_from_env(
         config["environment"] = environment
     if service_name:
         config["service_name"] = service_name
+    if agent_name:
+        config["agent_name"] = agent_name
     for name in ("session_id", "user_id"):
         value = as_non_empty_string(source.get(f"SOFTPROBE_{name.upper()}"))
         if value:
@@ -235,10 +243,15 @@ def resolve_softprobe_config_from_mapping(
     service_name = as_non_empty_string(
         raw.get("service_name") or raw.get("serviceName")
     ) or as_non_empty_string(attributes.get("service.name"))
+    agent_name = as_non_empty_string(
+        raw.get("agent_name") or raw.get("agentName")
+    ) or as_non_empty_string(attributes.get("agent.name"))
     if environment and "deployment.environment.name" not in attributes:
         attributes["deployment.environment.name"] = environment
     if service_name and "service.name" not in attributes:
         attributes["service.name"] = service_name
+    if agent_name and "agent.name" not in attributes:
+        attributes["agent.name"] = agent_name
 
     config: ResolvedSoftprobeConfig = {
         "ingestion_key": ingestion_key,
@@ -252,6 +265,8 @@ def resolve_softprobe_config_from_mapping(
         config["environment"] = environment
     if service_name:
         config["service_name"] = service_name
+    if agent_name:
+        config["agent_name"] = agent_name
     session_id = as_non_empty_string(raw.get("session_id") or raw.get("sessionId"))
     user_id = as_non_empty_string(raw.get("user_id") or raw.get("userId"))
     if session_id:

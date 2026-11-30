@@ -50,6 +50,7 @@ class SoftprobeClient:
         otlp: Mapping[str, Any] | None = None,
         resource_attributes: Mapping[str, Any] | None = None,
         service_name: str = "softprobe-app",
+        agent_name: str | None = None,
         service_version: str | None = None,
         environment: str | None = None,
         release: str | None = None,
@@ -87,6 +88,8 @@ class SoftprobeClient:
             ResourceAttributes.SERVICE_NAME: service_name,
             "telemetry.sdk.name": "softprobe",
         }
+        if agent_name and agent_name.strip():
+            resource_attrs["agent.name"] = agent_name.strip()
         if service_version:
             resource_attrs[ResourceAttributes.SERVICE_VERSION] = service_version
         if environment:
@@ -182,6 +185,8 @@ class SoftprobeClient:
         attributes.update(explicit_attributes)
         if overrides.get("service_name") and "service.name" not in explicit_attributes:
             attributes["service.name"] = overrides["service_name"]
+        if overrides.get("agent_name") and "agent.name" not in explicit_attributes:
+            attributes["agent.name"] = overrides["agent_name"]
         if (
             overrides.get("environment")
             and "deployment.environment.name" not in explicit_attributes
@@ -202,6 +207,8 @@ class SoftprobeClient:
             kwargs["user_id"] = cfg["user_id"]
         if cfg.get("service_name"):
             kwargs["service_name"] = cfg["service_name"]
+        if cfg.get("agent_name"):
+            kwargs["agent_name"] = cfg["agent_name"]
         kwargs.update({
             name: value
             for name, value in overrides.items()

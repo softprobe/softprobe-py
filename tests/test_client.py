@@ -341,3 +341,35 @@ async def test_async_generation_context() -> None:
     assert spans[0]["name"] == "async.gen"
     assert spans[0]["observation_type"] == "generation"
     client.shutdown()
+
+
+def test_emits_agent_name_resource_attribute(monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter = InMemorySpanExporter()
+    direct_client = SoftprobeClient(
+        ingestion_key="spk-direct",
+        service_name="travel-api",
+        agent_name="concierge-agent",
+        span_exporter=exporter,
+        use_simple_processor=True,
+    )
+    direct_client.start_observation(name="direct-agent", as_type="span").end()
+    direct_client.force_flush()
+    direct_attrs = exporter.get_finished_spans()[0].resource.attributes
+    assert direct_attrs["service.name"] == "travel-api"
+    assert direct_attrs["agent.name"] == "concierge-agent"
+    direct_client.shutdown()
+
+    env_exporter = InMemorySpanExporter()
+    monkeypatch.setenv("INGESTION_KEY", "spk-env")
+    monkeypatch.setenv("OTEL_SERVICE_NAME", "billing-api")
+    monkeypatch.setenv("SOFTPROBE_AGENT_NAME", "refund-agent")
+    env_client = SoftprobeClient.from_env(
+        span_exporter=env_exporter,
+        use_simple_processor=True,
+    )
+    env_client.start_observation(name="env-agent", as_type="span").end()
+    env_client.force_flush()
+    env_attrs = env_exporter.get_finished_spans()[0].resource.attributes
+    assert env_attrs["service.name"] == "billing-api"
+    assert env_attrs["agent.name"] == "refund-agent"
+    env_client.shutdown()
