@@ -2,14 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from contextvars import Token
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Union
 
 from opentelemetry import context as otel_context
-from opentelemetry import trace
 from opentelemetry.trace import (
-    NonRecordingSpan,
     Span,
     SpanContext,
     Status,
@@ -22,7 +21,14 @@ from softprobe.attributes import (
     build_generation_attributes,
     build_observation_attributes,
 )
-from softprobe.propagation import get_propagated_attributes
+from softprobe.propagation import (
+    SoftprobeContextState,
+    get_propagated_attributes,
+    get_softprobe_context_state,
+    push_softprobe_span,
+    reset_softprobe_state,
+    resolve_softprobe_span_parent_context,
+)
 from softprobe.redaction import serialize_captured
 from softprobe.types import Attributes, ObservationType
 
@@ -57,22 +63,33 @@ def _resolve_parent_context(
     *,
     parent: Observation | None = None,
     trace_context: Mapping[str, str] | None = None,
-) -> Any | None:
-    if parent is not None:
-        return trace.set_span_in_context(parent.otel_span)
-    if not trace_context:
-        return None
-    trace_id = trace_context.get("trace_id")
-    if not trace_id:
-        return None
-    parent_span_id = trace_context.get("parent_span_id") or "0"
-    span_context = SpanContext(
-        trace_id=int(trace_id, 16),
-        span_id=int(parent_span_id, 16),
-        is_remote=True,
-        trace_flags=TraceFlags(0x01),
+    root: bool = False,
+    detached: bool = False,
+) -> otel_context.Context:
+    explicit_span_ctx: SpanContext | None = None
+    if trace_context:
+        trace_id = trace_context.get("trace_id")
+        if trace_id:
+            parent_span_id = trace_context.get("parent_span_id") or "0"
+            try:
+                tid_int = int(trace_id, 16)
+                sid_int = int(parent_span_id, 16)
+                candidate = SpanContext(
+                    trace_id=tid_int,
+                    span_id=sid_int,
+                    is_remote=True,
+                    trace_flags=TraceFlags(0x01),
+                )
+                if candidate.is_valid:
+                    explicit_span_ctx = candidate
+            except ValueError:
+                explicit_span_ctx = None
+    return resolve_softprobe_span_parent_context(
+        explicit_parent_span=parent.otel_span if parent is not None else None,
+        explicit_parent_span_context=explicit_span_ctx,
+        root=root,
+        detached=detached,
     )
-    return trace.set_span_in_context(NonRecordingSpan(span_context))
 
 
 def _merged_defaults(
@@ -117,13 +134,20 @@ class Observation:
         span: Span,
         runtime: ObservationRuntime,
         observation_type: ObservationType,
+        *,
+        is_detached_root: bool = False,
     ) -> None:
         self._span = span
         self._runtime = runtime
         self._observation_type = observation_type
+        self._is_detached_root = is_detached_root
         self._ended = False
         self._saw_error = False
-        self._token: Any | None = None
+        self._token: Token[SoftprobeContextState] | None = None
+
+    @property
+    def is_detached_root(self) -> bool:
+        return self._is_detached_root
 
     @property
     def span_id(self) -> str:
@@ -220,18 +244,22 @@ class Observation:
         elif not self._saw_error:
             self._span.set_status(Status(StatusCode.OK))
         end_ns = _to_unix_nanos(end_time)
-        if end_ns is not None:
-            self._span.end(end_time=end_ns)
-        else:
-            self._span.end()
-        self._ended = True
-        if self._token is not None:
-            otel_context.detach(self._token)
-            self._token = None
+        try:
+            if end_ns is not None:
+                self._span.end(end_time=end_ns)
+            else:
+                self._span.end()
+        finally:
+            self._ended = True
+            if self._token is not None:
+                reset_softprobe_state(self._token)
+                self._token = None
 
     def attach(self) -> None:
         if self._token is None:
-            self._token = otel_context.attach(trace.set_span_in_context(self._span))
+            self._token = push_softprobe_span(
+                self._span, detached=self._is_detached_root
+            )
 
 
 class Generation(Observation):
@@ -359,14 +387,16 @@ class Generation(Observation):
         elif not self._saw_error:
             self._span.set_status(Status(StatusCode.OK))
         end_ns = _to_unix_nanos(end_time)
-        if end_ns is not None:
-            self._span.end(end_time=end_ns)
-        else:
-            self._span.end()
-        self._ended = True
-        if self._token is not None:
-            otel_context.detach(self._token)
-            self._token = None
+        try:
+            if end_ns is not None:
+                self._span.end(end_time=end_ns)
+            else:
+                self._span.end()
+        finally:
+            self._ended = True
+            if self._token is not None:
+                reset_softprobe_state(self._token)
+                self._token = None
 
     def _emit_generation_events(
         self,
@@ -403,6 +433,7 @@ def start_observation(
     trace_name: str | None = None,
     parent: Observation | None = None,
     trace_context: Mapping[str, str] | None = None,
+    root: bool = False,
     start_time: TimeInput | None = None,
 ) -> Observation:
     defaults = _merged_defaults(
@@ -429,7 +460,18 @@ def start_observation(
         trace_name=defaults["trace_name"],
         redact_keys=runtime.redact_keys,
     )
-    parent_ctx = _resolve_parent_context(parent=parent, trace_context=trace_context)
+    effective_root = bool(root and parent is None and not trace_context)
+    detached = (
+        effective_root
+        or bool(parent is not None and parent.is_detached_root)
+        or bool(parent is None and not trace_context and get_softprobe_context_state().detached)
+    )
+    parent_ctx = _resolve_parent_context(
+        parent=parent,
+        trace_context=trace_context,
+        root=effective_root,
+        detached=detached,
+    )
     start_ns = _to_unix_nanos(start_time)
     span_kwargs: dict[str, Any] = {
         "name": name,
@@ -439,7 +481,7 @@ def start_observation(
     if start_ns is not None:
         span_kwargs["start_time"] = start_ns
     span = runtime.tracer.start_span(**span_kwargs)
-    return Observation(span, runtime, as_type)
+    return Observation(span, runtime, as_type, is_detached_root=detached)
 
 
 def start_generation(
@@ -458,6 +500,7 @@ def start_generation(
     trace_name: str | None = None,
     parent: Observation | None = None,
     trace_context: Mapping[str, str] | None = None,
+    root: bool = False,
     model: str | None = None,
     response_model: str | None = None,
     provider: str | None = None,
@@ -510,7 +553,18 @@ def start_generation(
         finish_reasons=finish_reasons,
         prompt=prompt,
     )
-    parent_ctx = _resolve_parent_context(parent=parent, trace_context=trace_context)
+    effective_root = bool(root and parent is None and not trace_context)
+    detached = (
+        effective_root
+        or bool(parent is not None and parent.is_detached_root)
+        or bool(parent is None and not trace_context and get_softprobe_context_state().detached)
+    )
+    parent_ctx = _resolve_parent_context(
+        parent=parent,
+        trace_context=trace_context,
+        root=effective_root,
+        detached=detached,
+    )
     start_ns = _to_unix_nanos(start_time)
     span_kwargs: dict[str, Any] = {
         "name": name,
@@ -520,7 +574,7 @@ def start_generation(
     if start_ns is not None:
         span_kwargs["start_time"] = start_ns
     span = runtime.tracer.start_span(**span_kwargs)
-    generation = Generation(span, runtime, "generation")
+    generation = Generation(span, runtime, "generation", is_detached_root=detached)
     generation.update(
         prompt_event=prompt_event,
         completion_event=completion_event,
