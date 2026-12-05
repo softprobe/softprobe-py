@@ -378,13 +378,25 @@ def extract_trace_headers(
 
     replay_sig = _read_single_header(headers, SP_REPLAY_SIG_HEADER)
 
-    # Enrich the yielded OTel Context with Softprobe Context keys while keeping
-    # customer global `otel_context.get_current()` completely untouched!
-    yielded_ctx = extracted_ctx
+    # Build the yielded OTel Context cleanly from an empty Context so rejected/duplicate
+    # `traceparent` headers never leak through `_raw_w3c_propagator` into `yielded_ctx`,
+    # and percent-encoded baggage keys (e.g. `%E7%A7%9F`) stay single-decoded consistently.
+    yielded_ctx = otel_context.Context()
     if w3c_sc is not None:
+        otel_sc = otel_trace.get_current_span(extracted_ctx).get_span_context()
+        if otel_sc.is_valid and otel_sc.trace_id == w3c_sc.trace_id and otel_sc.trace_state:
+            w3c_sc = SpanContext(
+                trace_id=w3c_sc.trace_id,
+                span_id=w3c_sc.span_id,
+                is_remote=True,
+                trace_flags=w3c_sc.trace_flags,
+                trace_state=otel_sc.trace_state,
+            )
         yielded_ctx = otel_trace.set_span_in_context(
             NonRecordingSpan(w3c_sc), context=yielded_ctx
         )
+    for bk, bv in parsed_baggage.items():
+        yielded_ctx = otel_baggage.set_baggage(bk, bv, context=yielded_ctx)
     if raw_tracestate:
         yielded_ctx = otel_context.set_value(
             _SP_TRACESTATE_CONTEXT_KEY, raw_tracestate, context=yielded_ctx

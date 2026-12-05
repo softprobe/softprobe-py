@@ -500,16 +500,18 @@ def test_detached_root_nested_boundary_and_baggage_encoding_limits() -> None:
         )
         bad_tc_obs.end()
 
-    # W3C §3.2.3.1: duplicate traceparent headers MUST be rejected.
+    # W3C §3.2.3.1: duplicate traceparent headers MUST be rejected (in BOTH Softprobe
+    # ContextVar AND the yielded OTel Context!).
     with (
         extract_trace_headers(
             [
                 ("traceparent", "00-11111111111111111111111111111111-2222222222222222-01"),
                 ("traceparent", "00-33333333333333333333333333333333-4444444444444444-01"),
             ]
-        ),
+        ) as dup_ctx,
         client.observation(name="dup.tp") as dup_obs,
     ):
+        assert not otel_trace.get_current_span(dup_ctx).get_span_context().is_valid
         assert dup_obs.trace_id not in {
             "11111111111111111111111111111111",
             "33333333333333333333333333333333",
