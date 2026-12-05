@@ -41,6 +41,7 @@ from softprobe.observation import (
 from softprobe.propagation import (
     BaggageSessionSpanProcessor,
     is_detached_context,
+    mark_detached_context,
     propagate_attributes,
     resolve_softprobe_span_parent_context,
     with_softprobe_span,
@@ -77,8 +78,8 @@ class _SoftprobeTracer(Tracer):
             )
         )
         parent_ctx = (
-            context
-            if is_detached
+            mark_detached_context(context)
+            if (is_detached and context is not None)
             else resolve_softprobe_span_parent_context(explicit_context=context)
         )
         return self._delegate.start_span(

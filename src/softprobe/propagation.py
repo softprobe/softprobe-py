@@ -115,6 +115,10 @@ def is_detached_context(context: otel_context.Context | None) -> bool:
     )
 
 
+def mark_detached_context(context: otel_context.Context) -> otel_context.Context:
+    return otel_context.set_value(_SP_DETACHED_CONTEXT_KEY, True, context=context)
+
+
 def push_softprobe_span(
     span: otel_trace.Span,
     *,
@@ -346,10 +350,22 @@ def extract_trace_headers(
     into Softprobe's private ContextVar without mutating customer global OTel context.
 
     Treated as a complete new inbound request boundary: replaces inbound fields and
-    attributes cleanly (never inheriting stale outer replay state or attributes).
+    attributes cleanly (never inheriting stale outer replay state, baggage, or attributes),
+    including when `headers` is empty or None.
     """
     if not headers:
-        yield otel_context.Context()
+        empty_boundary = SoftprobeContextState(
+            span_stack=(),
+            has_inbound_boundary=True,
+            detached=False,
+            attributes={},
+            baggage_entries={},
+        )
+        token = _sp_state_var.set(empty_boundary)
+        try:
+            yield otel_context.Context()
+        finally:
+            _sp_state_var.reset(token)
         return
 
     empty_ctx = otel_context.Context()
@@ -535,6 +551,8 @@ def resolve_active_outbound_span_context(
         from_ctx = otel_trace.get_current_span(context).get_span_context()
         if from_ctx.is_valid:
             return from_ctx
+        if is_detached_context(context):
+            return None
 
     state = _sp_state_var.get()
     if state.span_stack:
@@ -549,9 +567,10 @@ def resolve_active_outbound_span_context(
     ):
         return state.inbound_span_context
 
-    global_sc = otel_trace.get_current_span().get_span_context()
-    if global_sc.is_valid:
-        return global_sc
+    if not state.has_inbound_boundary and not state.detached:
+        global_sc = otel_trace.get_current_span().get_span_context()
+        if global_sc.is_valid:
+            return global_sc
     return None
 
 
@@ -575,14 +594,15 @@ def build_outgoing_softprobe_headers(
         return OutgoingSoftprobeHeaders()
 
     state = _sp_state_var.get()
+    is_ctx_detached = is_detached_context(context)
     span_ctx = resolve_active_outbound_span_context(context)
-    inherit_inbound = not state.detached
+    inherit_inbound = (not state.detached) and (not is_ctx_detached)
 
     # When no explicit `context` is passed and no `extract_trace_headers` boundary owns
     # inbound state, check `otel_context.get_current()` (unless detached) so frameworks
     # using `wrap_propagator` without `extract_trace_headers` still forward replay state.
     eff_ctx: otel_context.Context | None = (
-        context
+        (None if is_ctx_detached else context)
         if context is not None
         else (
             otel_context.get_current()
@@ -852,7 +872,8 @@ def _preserve_valid_traceparent_header(headers: dict[str, str]) -> str | None:
                 kept_key = key
             else:
                 del headers[key]
-    if kept_key is not None:
+    if kept_key is not None and valid_existing is not None:
+        headers[kept_key] = valid_existing
         for key in list(headers.keys()):
             if key.lower() == "traceparent" and key != kept_key:
                 del headers[key]
@@ -1119,30 +1140,53 @@ class BaggageSessionSpanProcessor(SpanProcessor):
         state = _sp_state_var.get()
         existing_attrs = getattr(span, "attributes", None)
 
-        if not _has_explicit_session_attribute(existing_attrs):
-            session_id = get_baggage_session_id(parent_context)
-            if session_id is not None:
-                span.set_attribute("sp.session.id", session_id)
-                span.set_attribute("gen_ai.conversation.id", session_id)
-
         eff_parent_ctx = (
             parent_context if parent_context is not None else otel_context.get_current()
         )
         parent_sc = otel_trace.get_current_span(eff_parent_ctx).get_span_context()
         is_entry_span = (not parent_sc.is_valid) or parent_sc.is_remote
 
-        is_detached_ctx = bool(
+        is_explicit_empty_ctx = parent_context is not None and len(parent_context) == 0
+        is_detached_ctx = is_explicit_empty_ctx or bool(
             otel_context.get_value(_SP_DETACHED_CONTEXT_KEY, context=eff_parent_ctx)
         )
-        ctx_sp_raw = otel_context.get_value(_SP_STATE_CONTEXT_KEY, context=eff_parent_ctx)
+
+        if not _has_explicit_session_attribute(existing_attrs):
+            if is_explicit_empty_ctx:
+                session_id = None
+            elif is_detached_ctx and parent_context is not None:
+                # For detached contexts (e.g. `root=True` finalized with orthogonal session,
+                # or explicit `Context()` with none), read session ONLY from `parent_context`.
+                raw_det = otel_baggage.get_baggage(BAGGAGE_SESSION_KEY, context=parent_context)
+                head_det = raw_det.split(";", 1)[0] if isinstance(raw_det, str) else raw_det
+                session_id = normalize_valid_session_id(head_det)
+            else:
+                session_id = get_baggage_session_id(parent_context)
+            if session_id is not None:
+                span.set_attribute("sp.session.id", session_id)
+                span.set_attribute("gen_ai.conversation.id", session_id)
+
+        # When `parent_context is None` inside an `extract_trace_headers` boundary, do NOT
+        # read stale outer `wrap_propagator` SP keys from ambient global OTel context.
+        ctx_sp_raw = (
+            None
+            if (parent_context is None and state.has_inbound_boundary)
+            else otel_context.get_value(_SP_STATE_CONTEXT_KEY, context=eff_parent_ctx)
+        )
+        span_sc = span.get_span_context()
         if isinstance(ctx_sp_raw, SpTraceState):
             if is_detached_ctx or (state.detached and parent_context is None):
+                return
+            if (
+                parent_sc.is_valid
+                and span_sc.is_valid
+                and span_sc.trace_id != parent_sc.trace_id
+            ):
                 return
             sp_state = ctx_sp_raw
         else:
             if state.detached or is_detached_ctx or state.inbound_sp_state is None:
                 return
-            span_sc = span.get_span_context()
             if (
                 state.inbound_span_context is not None
                 and span_sc.is_valid

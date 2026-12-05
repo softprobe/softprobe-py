@@ -567,3 +567,138 @@ async def test_asyncio_concurrent_tasks_isolate_softprobe_contextvar() -> None:
     assert r2[SP_REPLAY_SIG_HEADER] == "v1.k1.1.sig2"
     assert "sp.session.id=sess_r2" in r2["baggage"]
     client.shutdown()
+
+
+def test_exhaustive_boundary_and_detachment_negative_guards() -> None:
+    """Whole-class negative audit across all boundary & detachment state channels."""
+    from opentelemetry.baggage.propagation import W3CBaggagePropagator
+    from opentelemetry.propagators.composite import CompositePropagator
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    from softprobe.propagation import resolve_softprobe_span_parent_context
+
+    client, exporter = _make_client()
+
+    cust_exporter = InMemorySpanExporter()
+    cust_provider = TracerProvider()
+    cust_provider.add_span_processor(create_softprobe_span_processor())
+    cust_provider.add_span_processor(SimpleSpanProcessor(cust_exporter))
+    cust_tracer = cust_provider.get_tracer("customer.audit")
+
+    wrapped = wrap_propagator(
+        CompositePropagator([TraceContextTextMapPropagator(), W3CBaggagePropagator()])
+    )
+    outer_ctx = wrapped.extract(
+        {
+            "traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+            "tracestate": "sp=mode:full-replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:r-outer",
+            "baggage": "tenant=acme,sp.session.id=sess_outer",
+            SP_REPLAY_SIG_HEADER: "v1.k1.1900000000.sig_outer",
+        }
+    )
+
+    tok = otel_context.attach(outer_ctx)
+    try:
+        # 1. Empty `{}` and `None` extract_trace_headers MUST still establish a clean boundary
+        #    and MUST NOT leak outer global wrap_propagator traceparent/replay/sig/baggage.
+        for empty_headers in ({}, None):
+            with extract_trace_headers(empty_headers):
+                assert inject_trace_headers() == {}
+                with client.observation(name=f"empty.{empty_headers is None}"):
+                    pass
+                # 2. Customer OTel span inside extract_trace_headers MUST NOT inherit outer
+                #    wrap_propagator replay/session state from ambient global context.
+                with cust_tracer.start_as_current_span(f"cust.empty.{empty_headers is None}"):
+                    pass
+
+        # 3. Detached context passed to inject_trace_headers MUST NOT inherit replay/sig.
+        detached_ctx = resolve_softprobe_span_parent_context(root=True)
+        det_out = inject_trace_headers(context=detached_ctx)
+        assert "mode:full-replay" not in det_out.get("tracestate", "")
+        assert SP_REPLAY_SIG_HEADER not in det_out
+    finally:
+        otel_context.detach(tok)
+
+    # 4. Explicit `Context()` passed to client.tracer.start_span inside tracestate-only replay
+    #    (no inbound traceparent) MUST NOT stamp outer sp.mode/sp.replay.id/sp.session.id.
+    with extract_trace_headers(
+        {
+            "tracestate": "sp=mode:full-replay;tid:SP-10-4-legacy;rid:r-tsonly",
+            "baggage": "sp.session.id=sess_tsonly",
+            SP_REPLAY_SIG_HEADER: "v1.k1.1900000000.sig_tsonly",
+        }
+    ):
+        empty_ctx_span = client.tracer.start_span(
+            "explicit.empty.tsonly", context=otel_context.Context()
+        )
+        empty_ctx_span.end()
+
+        # Customer native OTel tracer passing explicit empty Context() inside tracestate-only replay
+        # MUST NOT stamp outer sp.mode/sp.replay.id/sp.session.id either!
+        cust_empty_span = cust_tracer.start_span(
+            "cust.explicit.empty.tsonly", context=otel_context.Context()
+        )
+        cust_empty_span.end()
+
+        # 5. Implicit Level-1 child created inside `root=True` MUST propagate is_detached_root=True
+        #    to grandchildren created via `parent=child` even after exiting the `root=True` scope!
+        with client.observation(name="detached.root.parent", root=True):
+            implicit_child = client.start_observation(name="detached.implicit.child")
+            assert implicit_child.is_detached_root is True
+            implicit_child.end()
+        grandchild = client.start_observation(
+            name="detached.grandchild.outside", parent=implicit_child
+        )
+        assert grandchild.is_detached_root is True
+        grandchild.end()
+
+    client.force_flush()
+    cust_provider.force_flush()
+
+    sp_by_name = {s.name: dict(s.attributes or {}) for s in exporter.get_finished_spans()}
+    cust_by_name = {s.name: dict(s.attributes or {}) for s in cust_exporter.get_finished_spans()}
+
+    for name in ("empty.False", "empty.True", "explicit.empty.tsonly"):
+        attrs = sp_by_name[name]
+        for forbidden in (
+            "sp.mode",
+            "sp.replay.id",
+            "sp.record.trace_id",
+            "sp.session.id",
+            "gen_ai.conversation.id",
+        ):
+            assert forbidden not in attrs, f"{name} leaked {forbidden}={attrs[forbidden]}"
+
+    for name in ("cust.empty.False", "cust.empty.True", "cust.explicit.empty.tsonly"):
+        attrs = cust_by_name[name]
+        for forbidden in (
+            "sp.mode",
+            "sp.replay.id",
+            "sp.record.trace_id",
+            "sp.session.id",
+            "gen_ai.conversation.id",
+        ):
+            assert forbidden not in attrs, f"{name} leaked {forbidden}={attrs[forbidden]}"
+
+    for name in ("detached.implicit.child", "detached.grandchild.outside"):
+        attrs = sp_by_name[name]
+        for forbidden in ("sp.mode", "sp.replay.id", "sp.record.trace_id"):
+            assert forbidden not in attrs, f"{name} leaked {forbidden}={attrs[forbidden]}"
+
+    # 6. If span.end() throws inside Observation.end(), private ContextVar token MUST still reset!
+    from softprobe.propagation import get_softprobe_context_state
+
+    boom_obs = client.start_observation(name="boom.end")
+    boom_obs.attach()
+    assert len(get_softprobe_context_state().span_stack) == 1
+
+    def _boom_end(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("exporter boom")
+
+    boom_obs._span.end = _boom_end  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="exporter boom"):
+        boom_obs.end()
+    assert get_softprobe_context_state().span_stack == ()
+
+    client.shutdown()
+    cust_provider.shutdown()

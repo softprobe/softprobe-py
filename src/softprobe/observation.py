@@ -24,6 +24,7 @@ from softprobe.attributes import (
 from softprobe.propagation import (
     SoftprobeContextState,
     get_propagated_attributes,
+    get_softprobe_context_state,
     push_softprobe_span,
     reset_softprobe_state,
     resolve_softprobe_span_parent_context,
@@ -243,14 +244,16 @@ class Observation:
         elif not self._saw_error:
             self._span.set_status(Status(StatusCode.OK))
         end_ns = _to_unix_nanos(end_time)
-        if end_ns is not None:
-            self._span.end(end_time=end_ns)
-        else:
-            self._span.end()
-        self._ended = True
-        if self._token is not None:
-            reset_softprobe_state(self._token)
-            self._token = None
+        try:
+            if end_ns is not None:
+                self._span.end(end_time=end_ns)
+            else:
+                self._span.end()
+        finally:
+            self._ended = True
+            if self._token is not None:
+                reset_softprobe_state(self._token)
+                self._token = None
 
     def attach(self) -> None:
         if self._token is None:
@@ -384,14 +387,16 @@ class Generation(Observation):
         elif not self._saw_error:
             self._span.set_status(Status(StatusCode.OK))
         end_ns = _to_unix_nanos(end_time)
-        if end_ns is not None:
-            self._span.end(end_time=end_ns)
-        else:
-            self._span.end()
-        self._ended = True
-        if self._token is not None:
-            reset_softprobe_state(self._token)
-            self._token = None
+        try:
+            if end_ns is not None:
+                self._span.end(end_time=end_ns)
+            else:
+                self._span.end()
+        finally:
+            self._ended = True
+            if self._token is not None:
+                reset_softprobe_state(self._token)
+                self._token = None
 
     def _emit_generation_events(
         self,
@@ -456,7 +461,11 @@ def start_observation(
         redact_keys=runtime.redact_keys,
     )
     effective_root = bool(root and parent is None and not trace_context)
-    detached = effective_root or bool(parent is not None and parent.is_detached_root)
+    detached = (
+        effective_root
+        or bool(parent is not None and parent.is_detached_root)
+        or bool(parent is None and not trace_context and get_softprobe_context_state().detached)
+    )
     parent_ctx = _resolve_parent_context(
         parent=parent,
         trace_context=trace_context,
@@ -545,7 +554,11 @@ def start_generation(
         prompt=prompt,
     )
     effective_root = bool(root and parent is None and not trace_context)
-    detached = effective_root or bool(parent is not None and parent.is_detached_root)
+    detached = (
+        effective_root
+        or bool(parent is not None and parent.is_detached_root)
+        or bool(parent is None and not trace_context and get_softprobe_context_state().detached)
+    )
     parent_ctx = _resolve_parent_context(
         parent=parent,
         trace_context=trace_context,
