@@ -1,0 +1,467 @@
+{
+  "specVersion": "softprobe.propagation.v1",
+  "date": "2026-12-05",
+  "alignedBranches": {
+    "sp-agent-java": ["origin/main", "origin/feat/fulllink"],
+    "backend": ["origin/main", "origin/feat/fulllink"],
+    "softprobe-js": ["origin/main"],
+    "softprobe-py": ["origin/main"],
+    "explorer": ["origin/staging"],
+    "thelake": ["origin/main"]
+  },
+  "headers": {
+    "traceparent": {
+      "standard": "W3C Trace Context Level 1",
+      "rule": "NEVER overwrite an existing valid traceparent. Mint a new W3C traceparent ONLY when absent and both traceId (32 lowercase hex, non-zero) and spanId (16 lowercase hex, non-zero) are valid. Legacy non-W3C IDs (e.g. SP-10-4-...) MUST NOT be emitted in traceparent."
+    },
+    "tracestate": {
+      "vendorKey": "sp",
+      "entrySeparator": ";",
+      "kvSeparator": ":",
+      "knownSubKeys": {
+        "mode": "string: 'replay' | 'full-replay' (absent = record)",
+        "tid": "string: recorded traceId (32-hex W3C or legacy)",
+        "rid": "string: stable replayId (primary key, MUST NOT be replaced by signature)",
+        "cs": "string: '1' enables callsite collection on mock misses",
+        "sid": "string: 16-hex parent spanId owned by a Softprobe sender",
+        "sg": "string: target recorded segmentId for full-link replay (from feat/fulllink)",
+        "fl": "string: '1' enables full-link recording flag",
+        "dp": "non-negative integer: hop depth from full-link root"
+      },
+      "unknownSubKeysPolicy": "PRESERVE_ALL_ON_SERVER_MERGE",
+      "trimming": {
+        "maxEntries": 32,
+        "targetLength": 512,
+        "largeEntryThreshold": 128,
+        "spEntryPosition": "FIRST",
+        "neverDropSpEntry": true,
+        "order": [
+          "1. Place sp=... entry first; preserve relative order of all foreign vendor entries.",
+          "2. While total entries > 32, remove foreign entry from the tail.",
+          "3. While total length > 512, remove the last foreign entry whose length > 128.",
+          "4. While total length > 512 and foreign entries remain, remove foreign entry from the tail."
+        ]
+      }
+    },
+    "baggage": {
+      "sessionKey": "sp.session.id",
+      "mergeRule": "Key-level upsert; preserve all customer baggage entries unchanged. Support both string and string[] header carriers. sp-agent-java is read-only on baggage."
+    },
+    "replaySignature": {
+      "headerName": "X-SP-Replay-Sig",
+      "headerFormat": "v1.<kid>.<expUnixSec>.<sigBase64Url>",
+      "algorithm": "ECDSA_P256_SHA256",
+      "jdk8NativeSupport": "SunEC SHA256withECDSA (zero third-party dependency in sp-agent-java)",
+      "keyDistribution": "JWKS public keys per environment (prod and non-prod keys MUST be physically isolated)",
+      "canonicalPayloadFormat": "v1|<rid>|<tid>|<mode>|<envId>|<appScope>|<expUnixSec>",
+      "encoding": "base64url-no-pad",
+      "appScopeNote": "Use workspace/chain scope instead of single appId so multi-service feat/fulllink full-replay validates across downstream apps",
+      "clientPolicy": {
+        "browserWebRecord": "FORBIDDEN (never read, mint, or forward replay keys or X-SP-Replay-Sig)",
+        "reactNative": "FORBIDDEN (never read, mint, or forward replay keys or X-SP-Replay-Sig)",
+        "serverSdkJsPy": "PASSTHROUGH_VERBATIM (do NOT strip mode/rid/sg/X-SP-Replay-Sig)"
+      },
+      "javaAgentVerification": {
+        "trigger": "Any inbound request where TraceContextHolder.isReplay() is true (covers both tracestate sp=mode:replay|full-replay AND sp-schedule-replay header)",
+        "entryPoints": ["Servlet/HTTP/Netty", "Dubbo", "gRPC", "MQ"],
+        "preHandshakePolicy": "FAIL_CLOSED (reject replay before first config handshake completes)",
+        "legacyBackendFallback": "Allowed ONLY after handshake explicitly confirms backend lacks replay signature capability and strict override is not set",
+        "onFailureAction": {
+          "http": "Reject with HTTP 403 Forbidden (NEVER downgrade to normal execution)",
+          "rpc": "Reject with PERMISSION_DENIED RPC error (NEVER downgrade to normal execution)",
+          "mq": "Skip business execution, emit independent security audit alert, and ACK message (NEVER NACK-loop consumer group, NEVER pollute business DLQ, NEVER execute production logic)"
+        }
+      }
+    }
+  },
+  "blackboxIdentityAndParentResolution": {
+    "otelTraceIdRule": "In JS/Py/Web/RN, OTel traceId ALWAYS comes from W3C traceparent / active context, NEVER overwritten by tracestate sp=tid.",
+    "spAttributesWrittenOnSpan": {
+      "sp.record.trace_id": "sp=tid (when present)",
+      "sp.upstream.sid": "sp=sid (when valid 16-hex)",
+      "sp.replay.id": "sp=rid (when present; MUST be excluded from recording views)",
+      "sp.mode": "sp=mode (when present)",
+      "sp.upstream.span_id": "Java agent only: inbound traceparent spanId when different from sp=sid"
+    },
+    "jsPyParentResolutionPriority": [
+      "1. Softprobe private AsyncLocalStorage / ContextVar span stack top (inherit parent span & traceId)",
+      "2. Inbound extracted W3C context stored in Softprobe ALS / ContextVar (preserves Browser -> Node edge)",
+      "3. Customer active OTel SpanContext (dynamic read via trace.getActiveSpan(), inherit traceId only without mutating customer context)",
+      "4. Mint fresh root traceId"
+    ],
+    "baggageResolution": "Independent of traceId priority; always attach resolved sp.session.id to Softprobe spans.",
+    "explorerGraphStitchingPriority": [
+      "1. span.parent_span_id (if present in fetched trace span set)",
+      "2. span.attributes['sp.upstream.sid'] (if present in fetched trace span set)",
+      "3. span.attributes['sp.upstream.span_id'] (if present in fetched trace span set)",
+      "4. Treat as independent sub-root under trace_id"
+    ]
+  },
+  "vectors": {
+    "tracestateCodec": [
+      {
+        "id": "ts-01-preserve-unknown-and-fulllink-keys",
+        "description": "Merging sid/tid MUST preserve mode, rid, cs, sg, fl, dp, future unknown sub-keys, and foreign vendors",
+        "input": {
+          "existingTracestate": "dd=s:1;p:aabbccddeeff0011,sp=mode:full-replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-42;cs:1;sid:1111111111111111;sg:seg-99;fl:1;dp:2;x_new:abc,nr=0",
+          "update": {
+            "sid": "2222222222222222"
+          }
+        },
+        "expected": {
+          "spSubKeysPreserved": {
+            "mode": "full-replay",
+            "tid": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "rid": "replay-42",
+            "cs": "1",
+            "sid": "2222222222222222",
+            "sg": "seg-99",
+            "fl": "1",
+            "dp": "2",
+            "x_new": "abc"
+          },
+          "spEntryFirst": true,
+          "foreignEntriesOrder": ["dd=s:1;p:aabbccddeeff0011", "nr=0"]
+        }
+      },
+      {
+        "id": "ts-02-trim-large-foreign-first-never-drop-sp",
+        "description": "When total length > 512, drop foreign entries > 128 chars first (preserving trailing short foreign entries like v7=short7), then tail foreign entries; NEVER drop sp=",
+        "input": {
+          "existingTracestate": "v1=short1,v2=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,v3=short3,v4=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb,v5=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc,v6=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd,v7=short7",
+          "spValue": "mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-99;sid:00f067aa0ba902b7"
+        },
+        "expected": {
+          "containsSpValue": true,
+          "spEntryFirst": true,
+          "maxTotalLength": 512,
+          "mustRetain": ["v1=short1", "v2=", "v3=short3", "v7=short7"],
+          "droppedFirst": ["v6=", "v5=", "v4="]
+        }
+      },
+      {
+        "id": "ts-03-trim-32-entries-cap-never-drop-sp",
+        "description": "When existing tracestate already has 32 foreign entries, inserting sp= drops the 32nd foreign entry and retains sp= first",
+        "input": {
+          "foreignEntryCount": 32,
+          "spValue": "tid:4bf92f3577b34da6a3ce929d0e0e4736;sid:00f067aa0ba902b7"
+        },
+        "expected": {
+          "totalEntries": 32,
+          "spEntryFirst": true,
+          "droppedEntryIndex": 31
+        }
+      },
+      {
+        "id": "ts-04-absent-mode-means-record",
+        "description": "An sp= entry without mode MUST decode as record mode, never replay",
+        "input": {
+          "tracestate": "sp=tid:4bf92f3577b34da6a3ce929d0e0e4736;sid:00f067aa0ba902b7"
+        },
+        "expected": {
+          "mode": null,
+          "isReplay": false,
+          "tid": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "sid": "00f067aa0ba902b7"
+        }
+      }
+    ],
+    "traceparentAndBaggage": [
+      {
+        "id": "tp-01-preserve-existing-traceparent-and-merge-baggage",
+        "description": "Outbound SDK MUST NOT overwrite existing traceparent AND MUST still merge baggage and tracestate(sp=)",
+        "input": {
+          "existingHeaders": {
+            "traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+            "baggage": "tenant=acme,region=us"
+          },
+          "activeSoftprobeSpan": {
+            "traceId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "spanId": "cccccccccccccccc",
+            "sessionId": "sess_12345"
+          }
+        },
+        "expected": {
+          "traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01",
+          "tracestateStartsWith": "sp=tid:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;sid:cccccccccccccccc",
+          "baggageContains": ["tenant=acme", "region=us", "sp.session.id=sess_12345"]
+        }
+      },
+      {
+        "id": "tp-02-array-headers-must-preserve-baggage",
+        "description": "Node http outgoing headers passed as raw string[] array MUST still merge baggage instead of early-returning",
+        "input": {
+          "existingHeadersType": "string[]",
+          "existingHeaders": ["traceparent", "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", "baggage", "foo=bar"],
+          "sessionId": "sess_arr_1"
+        },
+        "expected": {
+          "traceparentUnchanged": true,
+          "baggageContains": ["foo=bar", "sp.session.id=sess_arr_1"]
+        }
+      },
+      {
+        "id": "tp-03-mint-traceparent-when-absent-and-valid-w3c",
+        "description": "When no traceparent exists and IDs are valid W3C hex, write traceparent + tracestate per W3C section 4.2",
+        "input": {
+          "existingHeaders": {},
+          "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "spanId": "00f067aa0ba902b7"
+        },
+        "expected": {
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+          "tracestate": "sp=tid:4bf92f3577b34da6a3ce929d0e0e4736;sid:00f067aa0ba902b7"
+        }
+      },
+      {
+        "id": "tp-04-never-mint-traceparent-for-legacy-sp-traceid",
+        "description": "Legacy pre-W3C traceId (SP-10-4-...) MUST NOT be emitted into traceparent",
+        "input": {
+          "existingHeaders": {},
+          "traceId": "SP-10-4-202-26-4699332",
+          "spanId": "00f067aa0ba902b7"
+        },
+        "expected": {
+          "traceparentPresent": false,
+          "tracestate": "sp=tid:SP-10-4-202-26-4699332;sid:00f067aa0ba902b7"
+        }
+      }
+    ],
+    "browserAndMobileCorsAndSecurity": [
+      {
+        "id": "web-01-same-origin-injects-tracestate-and-baggage",
+        "description": "Same-origin fetch/XHR handled by http-body-capture wrapper injects traceparent (if absent), tracestate(sp=), and baggage(sp.session.id)",
+        "input": {
+          "pageOrigin": "https://app.example.com",
+          "requestUrl": "https://app.example.com/api/checkout",
+          "existingHeaders": {},
+          "propagateTracestateCorsUrls": []
+        },
+        "expected": {
+          "traceparentPresent": true,
+          "tracestatePresent": true,
+          "baggagePresent": true,
+          "replaySigPresent": false
+        }
+      },
+      {
+        "id": "web-02-cross-origin-omits-tracestate-by-default",
+        "description": "Cross-origin fetch/XHR NOT in propagateTracestateCorsUrls MUST NOT inject tracestate (prevents CORS preflight failure)",
+        "input": {
+          "pageOrigin": "https://app.example.com",
+          "requestUrl": "https://api.partner.com/v1/orders",
+          "existingHeaders": {},
+          "propagateTraceHeaderCorsUrls": ["https://api.partner.com"],
+          "propagateTracestateCorsUrls": []
+        },
+        "expected": {
+          "traceparentPresent": true,
+          "tracestatePresent": false,
+          "baggagePresent": false
+        }
+      },
+      {
+        "id": "web-03-cross-origin-preserves-customer-traceparent",
+        "description": "Browser/RN SDK MUST NOT overwrite an existing customer traceparent header and adopts its traceId",
+        "input": {
+          "pageOrigin": "https://app.example.com",
+          "requestUrl": "https://app.example.com/api/orders",
+          "existingHeaders": {
+            "traceparent": "00-11111111111111111111111111111111-2222222222222222-01"
+          }
+        },
+        "expected": {
+          "traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
+          "webRecordSpanTraceId": "11111111111111111111111111111111"
+        }
+      },
+      {
+        "id": "web-04-client-never-forwards-replay-mode",
+        "description": "Browser web-record and React Native MUST NEVER emit mode/rid/cs/X-SP-Replay-Sig",
+        "input": {
+          "inboundUntrustedMeta": {
+            "mode": "replay",
+            "rid": "forged-rid"
+          }
+        },
+        "expected": {
+          "outboundTracestateContainsMode": false,
+          "outboundHasReplaySig": false
+        }
+      }
+    ],
+    "replaySignatureVerification": [
+      {
+        "id": "sig-01-valid-ecdsa-p256-fulllink-replay-accepted-across-apps",
+        "description": "Valid ECDSA P-256 X-SP-Replay-Sig with workspace/chain appScope and matching envId enters full-replay on downstream Service B",
+        "input": {
+          "headers": {
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01",
+            "tracestate": "sp=mode:full-replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-1001;sg:seg-b-1",
+            "X-SP-Replay-Sig": "v1.k202612.1900000000.<valid-p256-sig-for-v1|replay-1001|4bf92f3577b34da6a3ce929d0e0e4736|full-replay|uat|ws-travel-ota|1900000000>"
+          },
+          "targetServiceAppId": "service-b-payment",
+          "targetEnvId": "uat",
+          "targetAppScope": "ws-travel-ota",
+          "nowUnixSec": 1899990000,
+          "publicKeyLoaded": true
+        },
+        "expected": {
+          "allowed": true,
+          "enterReplayMode": true
+        }
+      },
+      {
+        "id": "sig-02-cross-env-sig-rejected",
+        "description": "Valid UAT replay signature replayed against PROD MUST be hard-rejected due to envId mismatch and physically isolated keys",
+        "input": {
+          "headers": {
+            "tracestate": "sp=mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-1001",
+            "X-SP-Replay-Sig": "v1.uat-k1.1900000000.<sig-signed-for-uat>"
+          },
+          "targetEnvId": "prod",
+          "publicKeyLoaded": true
+        },
+        "expected": {
+          "allowed": false,
+          "downgradeToNormalExecution": false,
+          "httpStatus": 403
+        }
+      },
+      {
+        "id": "sig-03-missing-or-forged-sig-hard-reject-mq-ack-alert",
+        "description": "Forged or missing X-SP-Replay-Sig MUST hard-reject (HTTP 403 / RPC PERMISSION_DENIED / MQ skip+security-alert+ACK without NACK or business DLQ)",
+        "input": {
+          "headers": {
+            "tracestate": "sp=mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:forged-1"
+          },
+          "publicKeyLoaded": true
+        },
+        "expected": {
+          "allowed": false,
+          "downgradeToNormalExecution": false,
+          "httpStatus": 403,
+          "rpcCode": "PERMISSION_DENIED",
+          "mqAction": "SKIP_ALERT_AND_ACK"
+        }
+      },
+      {
+        "id": "sig-04-schedule-replay-header-also-verified",
+        "description": "Requests triggering replay via sp-schedule-replay header MUST pass through the same ECDSA P-256 verification gate",
+        "input": {
+          "headers": {
+            "sp-schedule-replay": "true",
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-1111111111111111-01"
+          },
+          "publicKeyLoaded": true
+        },
+        "expected": {
+          "allowed": false,
+          "httpStatus": 403
+        }
+      },
+      {
+        "id": "sig-05-pre-handshake-fail-closed",
+        "description": "Before agent completes first config handshake with backend, replay requests MUST fail closed",
+        "input": {
+          "headers": {
+            "tracestate": "sp=mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-1001"
+          },
+          "handshakeCompleted": false
+        },
+        "expected": {
+          "allowed": false,
+          "downgradeToNormalExecution": false,
+          "httpStatus": 403
+        }
+      },
+      {
+        "id": "sig-06-legacy-backend-negotiated-fallback",
+        "description": "After handshake explicitly confirms old backend has no replay signature capability and strict override is off, allow legacy replay for rolling compatibility",
+        "input": {
+          "headers": {
+            "tracestate": "sp=mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-legacy-1"
+          },
+          "handshakeCompleted": true,
+          "backendSupportsReplaySig": false,
+          "strictOverride": false
+        },
+        "expected": {
+          "allowed": true,
+          "enterReplayMode": true
+        }
+      }
+    ],
+    "parentResolutionAndExplorerStitching": [
+      {
+        "id": "pr-01-inbound-w3c-beats-customer-b3-span",
+        "description": "When Softprobe ALS stack is empty, inbound W3C traceparent takes priority over customer B3-only active span so Browser -> Node edge stays intact",
+        "input": {
+          "softprobeAlsStack": [],
+          "inboundExtractedW3c": {
+            "traceId": "11111111111111111111111111111111",
+            "parentSpanId": "2222222222222222"
+          },
+          "customerActiveSpan": {
+            "traceId": "99999999999999999999999999999999",
+            "spanId": "8888888888888888"
+          },
+          "inboundBaggageSessionId": "sess_browser_1"
+        },
+        "expected": {
+          "resolvedTraceId": "11111111111111111111111111111111",
+          "resolvedParentSpanId": "2222222222222222",
+          "resolvedSessionId": "sess_browser_1",
+          "mutatedCustomerGlobalContext": false
+        }
+      },
+      {
+        "id": "pr-02-replay-sp-tid-does-not-hijack-blackbox-traceid",
+        "description": "During replay, Blackbox SDK keeps OTel traceparent traceId and records sp=tid / sp=rid strictly as attributes",
+        "input": {
+          "inboundHeaders": {
+            "traceparent": "00-dddddddddddddddddddddddddddddddd-eeeeeeeeeeeeeeee-01",
+            "tracestate": "sp=mode:replay;tid:4bf92f3577b34da6a3ce929d0e0e4736;rid:replay-55;sid:00f067aa0ba902b7"
+          }
+        },
+        "expected": {
+          "blackboxSpanTraceId": "dddddddddddddddddddddddddddddddd",
+          "attributes": {
+            "sp.record.trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "sp.replay.id": "replay-55",
+            "sp.mode": "replay",
+            "sp.upstream.sid": "00f067aa0ba902b7"
+          },
+          "includedInRecordingView": false
+        }
+      },
+      {
+        "id": "pr-03-explorer-stitches-across-mesh-rewritten-traceparent",
+        "description": "When mesh rewrites traceparent.spanId to an unknown span, Explorer stitches Java span to upstream Node span via sp.upstream.sid",
+        "input": {
+          "traceId": "4bf92f3577b34da6a3ce929d0e0e4736",
+          "spans": [
+            {
+              "span_id": "1111111111111111",
+              "parent_span_id": null,
+              "service_name": "node-ai"
+            },
+            {
+              "span_id": "3333333333333333",
+              "parent_span_id": null,
+              "service_name": "java-order",
+              "attributes": {
+                "sp.upstream.sid": "1111111111111111",
+                "sp.upstream.span_id": "ffffffffffffffff"
+              }
+            }
+          ]
+        },
+        "expected": {
+          "effectiveParentOfJavaOrder": "1111111111111111",
+          "orphanCount": 0
+        }
+      }
+    ]
+  }
+}
