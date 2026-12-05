@@ -182,8 +182,19 @@ def inject_trace_headers(
     *,
     context: otel_context.Context | None = None,
 ) -> dict[str, str]:
-    """Inject active W3C traceparent and sp.session.id baggage into a headers dict."""
-    out: dict[str, str] = dict(headers or {})
+    """Inject active W3C traceparent and sp.session.id baggage into a headers dict.
+
+    Mutates and returns the caller's dict when one is passed (so the natural
+    ``inject_trace_headers(headers)`` call updates ``headers`` in place); otherwise
+    builds and returns a new dict.
+    """
+    out: dict[str, str]
+    if headers is None:
+        out = {}
+    elif isinstance(headers, dict):
+        out = headers
+    else:
+        out = dict(headers)
     prior_baggage = _take_case_insensitive_header(out, "baggage")
     effective_ctx = context if context is not None else otel_context.get_current()
     if get_baggage_session_id(effective_ctx) is None:
