@@ -326,6 +326,11 @@ def get_baggage_session_id(
     if from_state_attr is not None:
         return from_state_attr
 
+    if state.has_inbound_boundary:
+        # Active `extract_trace_headers` boundary owns inbound baggage cleanly;
+        # do not fall back to outer global OTel baggage from `wrap_propagator`.
+        return None
+
     raw_global = otel_baggage.get_baggage(
         BAGGAGE_SESSION_KEY, context=otel_context.get_current()
     )
@@ -455,11 +460,12 @@ def resolve_softprobe_span_parent_context(
 
     base_ctx = otel_context.Context() if (root or detached) else otel_context.get_current()
     if state.has_inbound_boundary and not (root or detached):
-        # An active `extract_trace_headers` boundary owns inbound SP state; strip any
-        # stale outer `wrap_propagator` SP keys from ambient global OTel context.
+        # An active `extract_trace_headers` boundary owns inbound SP state and baggage;
+        # strip stale outer `wrap_propagator` SP keys & session baggage from global OTel context.
         base_ctx = otel_context.set_value(_SP_STATE_CONTEXT_KEY, None, context=base_ctx)
         base_ctx = otel_context.set_value(_SP_TRACESTATE_CONTEXT_KEY, None, context=base_ctx)
         base_ctx = otel_context.set_value(_SP_REPLAY_SIG_CONTEXT_KEY, None, context=base_ctx)
+        base_ctx = otel_baggage.remove_baggage(BAGGAGE_SESSION_KEY, context=base_ctx)
 
     if explicit_parent_span is not None:
         return finalize(
@@ -660,7 +666,7 @@ def build_outgoing_softprobe_headers(
             active_span = otel_trace.get_current_span(context)
         elif state.span_stack:
             active_span = state.span_stack[-1]
-        else:
+        elif not state.has_inbound_boundary:
             active_span = otel_trace.get_current_span()
         span_attrs = getattr(active_span, "attributes", None)
         session_id = _read_explicit_session_attribute(span_attrs)
@@ -687,9 +693,10 @@ def build_outgoing_softprobe_headers(
         else:
             for k, v in state.baggage_entries.items():
                 add_baggage_entry(k, v)
-            for k, v in otel_baggage.get_all(context=otel_context.get_current()).items():
-                if isinstance(v, str) and v:
-                    add_baggage_entry(k, v)
+            if not state.has_inbound_boundary:
+                for k, v in otel_baggage.get_all(context=otel_context.get_current()).items():
+                    if isinstance(v, str) and v:
+                        add_baggage_entry(k, v)
 
     ordered: list[tuple[str, str]] = []
     effective_session = session_id or baggage_map.get(BAGGAGE_SESSION_KEY)

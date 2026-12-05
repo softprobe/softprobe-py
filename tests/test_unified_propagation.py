@@ -392,8 +392,10 @@ def test_wrap_propagator_and_create_softprobe_span_processor_across_non_w3c_b3()
     assert ambient_out.get(SP_REPLAY_SIG_HEADER) == "v1.k1.1900000000.sig_b3_py"
     assert "mode:full-replay" not in webhook_out.get("tracestate", "")
     assert SP_REPLAY_SIG_HEADER not in webhook_out
+    assert "baggage" not in webhook_out
     assert "sp.replay.id" not in inner_attrs
     assert "sp.mode" not in inner_attrs
+    assert "sp.session.id" not in inner_attrs
 
     customer_provider.force_flush()
     b3_span = next(s for s in customer_exporter.get_finished_spans() if s.name == "b3.child")
