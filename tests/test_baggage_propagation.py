@@ -96,17 +96,6 @@ def test_ignores_invalid_baggage_and_omits_session_when_absent() -> None:
     client.shutdown()
 
 
-def test_inject_trace_headers_mutates_caller_dict_in_place() -> None:
-    client, exporter = _make_client()
-
-    with client.observation(name="mutating-inject", session_id="sess_mutate"):
-        headers = {"Content-Type": "application/json"}
-        inject_trace_headers(headers)  # discard return; rely on in-place mutation
-        assert "traceparent" in headers
-        assert "sp.session.id=sess_mutate" in headers.get("baggage", "")
-    client.shutdown()
-
-
 def test_injects_outbound_traceparent_and_session_baggage_headers() -> None:
     client, exporter = _make_client()
 

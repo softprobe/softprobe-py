@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import os
-from collections.abc import AsyncIterator, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from typing import Any
 
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
@@ -15,6 +17,9 @@ from opentelemetry.sdk.trace.export import (
     SpanExporter,
 )
 from opentelemetry.semconv.resource import ResourceAttributes
+from opentelemetry.trace import Link, Span, SpanKind, Status, StatusCode, Tracer
+from opentelemetry.util._decorator import _agnosticcontextmanager
+from opentelemetry.util.types import Attributes as OtelAttributes
 
 from softprobe.config import (
     DEFAULT_THELAKE_BASE_URL,
@@ -33,11 +38,106 @@ from softprobe.observation import (
     start_generation,
     start_observation,
 )
-from softprobe.propagation import BaggageSessionSpanProcessor, propagate_attributes
+from softprobe.propagation import (
+    BaggageSessionSpanProcessor,
+    is_detached_context,
+    mark_detached_context,
+    propagate_attributes,
+    resolve_softprobe_span_parent_context,
+    with_softprobe_span,
+)
 from softprobe.redaction import default_redact_keys
 from softprobe.scores import HttpScoreTransport, build_score_request
 from softprobe.tools import tool_span_attributes
 from softprobe.types import ObservationType, ScoreDataType, ScoreSource, ScoreTransport
+
+
+class _SoftprobeTracer(Tracer):
+    """Tracer proxy backed by Softprobe's private ContextVar (never mutates global OTel context)."""
+
+    def __init__(self, delegate: Tracer) -> None:
+        self._delegate = delegate
+
+    def start_span(
+        self,
+        name: str,
+        context: otel_context.Context | None = None,
+        kind: SpanKind = SpanKind.INTERNAL,
+        attributes: OtelAttributes = None,
+        links: Sequence[Link] | None = None,
+        start_time: int | None = None,
+        record_exception: bool = True,
+        set_status_on_exception: bool = True,
+        **kwargs: Any,
+    ) -> Span:
+        is_detached = bool(
+            context is not None
+            and (
+                is_detached_context(context)
+                or not otel_trace.get_current_span(context).get_span_context().is_valid
+            )
+        )
+        parent_ctx = (
+            mark_detached_context(context)
+            if (is_detached and context is not None)
+            else resolve_softprobe_span_parent_context(explicit_context=context)
+        )
+        return self._delegate.start_span(
+            name=name,
+            context=parent_ctx,
+            kind=kind,
+            attributes=attributes,
+            links=links,
+            start_time=start_time,
+            record_exception=record_exception,
+            set_status_on_exception=set_status_on_exception,
+            **kwargs,
+        )
+
+    @_agnosticcontextmanager
+    def start_as_current_span(
+        self,
+        name: str,
+        context: otel_context.Context | None = None,
+        kind: SpanKind = SpanKind.INTERNAL,
+        attributes: OtelAttributes = None,
+        links: Sequence[Link] | None = None,
+        start_time: int | None = None,
+        record_exception: bool = True,
+        set_status_on_exception: bool = True,
+        end_on_exit: bool = True,
+        **kwargs: Any,
+    ) -> Iterator[Span]:
+        is_detached = bool(
+            context is not None
+            and (
+                is_detached_context(context)
+                or not otel_trace.get_current_span(context).get_span_context().is_valid
+            )
+        )
+        span = self.start_span(
+            name=name,
+            context=context,
+            kind=kind,
+            attributes=attributes,
+            links=links,
+            start_time=start_time,
+            record_exception=record_exception,
+            set_status_on_exception=set_status_on_exception,
+            **kwargs,
+        )
+        with with_softprobe_span(span, detached=is_detached):
+            try:
+                yield span
+            except BaseException as exc:
+                if record_exception:
+                    span.record_exception(exc)
+                if set_status_on_exception:
+                    span.set_status(Status(StatusCode.ERROR, str(exc)))
+                raise
+            finally:
+                if end_on_exit:
+                    span.end()
 
 
 class SoftprobeClient:
@@ -116,11 +216,11 @@ class SoftprobeClient:
         self._provider = TracerProvider(resource=Resource.create(resource_attrs))
         self._provider.add_span_processor(BaggageSessionSpanProcessor())
         self._provider.add_span_processor(processor)
-        # Avoid set_tracer_provider so multiple clients/tests can coexist.
-        # Parent/child linking uses explicit context attach on observations.
-
+        # Never call set_tracer_provider so customer OTel SDKs & multiple clients coexist.
+        # Parent/child linking uses Softprobe's private ContextVar + read-only peek of active customer span.
+        raw_tracer = self._provider.get_tracer("softprobe", "0.1.0")
         self._runtime = ObservationRuntime(
-            tracer=self._provider.get_tracer("softprobe", "0.1.0"),
+            tracer=_SoftprobeTracer(raw_tracer),
             redact_keys=redact_keys or default_redact_keys(),
             session_id=session_id,
             user_id=user_id,
@@ -236,6 +336,7 @@ class SoftprobeClient:
         trace_name: str | None = None,
         parent: Observation | None = None,
         trace_context: Mapping[str, str] | None = None,
+        root: bool = False,
         start_time: datetime | float | None = None,
     ) -> Observation:
         self._assert_active()
@@ -255,6 +356,7 @@ class SoftprobeClient:
             trace_name=trace_name,
             parent=parent,
             trace_context=trace_context,
+            root=root,
             start_time=start_time,
         )
 
