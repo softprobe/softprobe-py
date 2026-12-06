@@ -10,7 +10,7 @@ from uuid import UUID
 from softprobe.client import SoftprobeClient
 from softprobe.identity import resolve_run_identity
 from softprobe.observation import Generation, Observation
-from softprobe.propagation import propagate_attributes
+from softprobe.propagation import normalize_valid_session_id, propagate_attributes
 from softprobe.tools import (
     normalize_tool_calls,
     record_tool_calls,
@@ -34,6 +34,16 @@ except ImportError as exc:  # pragma: no cover
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _session_id_from_span(span: Any) -> str | None:
+    """Read the session id stamped on a span's attributes (for parent inheritance)."""
+    attrs = getattr(span, "attributes", None) or {}
+    for key in ("sp.session.id", "session.id", "gen_ai.conversation.id"):
+        session_id = normalize_valid_session_id(attrs.get(key))
+        if session_id is not None:
+            return session_id
+    return None
 
 
 def _message_to_dict(message: BaseMessage) -> dict[str, Any]:
@@ -228,6 +238,11 @@ class CallbackHandler(BaseCallbackHandler):
             fallback_session_id=self._session_id,
             fallback_user_id=self._user_id,
         )
+        # Child spans (tool/chain/generation) without their own session metadata
+        # inherit the parent's session so outbound trace context (inject_trace_headers)
+        # carries sp.session.id and keeps the full stack correlated to one session.
+        if session_id is None and parent is not None:
+            session_id = _session_id_from_span(parent.otel_span)
         start_kwargs: dict[str, Any] = {
             "name": name,
             "as_type": as_type,
@@ -495,7 +510,7 @@ class CallbackHandler(BaseCallbackHandler):
             "name": str(run_name),
             "tool_call_id": str(tool_call_id) if tool_call_id else None,
         }
-        self._start(
+        obs = self._start(
             run_id=run_id,
             parent_run_id=parent_run_id,
             name=str(run_name),
@@ -510,6 +525,12 @@ class CallbackHandler(BaseCallbackHandler):
                 status="ok",
             ),
         )
+        # Make the tool span the active OTel context while the tool body runs, so
+        # any outbound HTTP call the tool makes (via inject_trace_headers) inherits
+        # the tool span's traceparent + sp.session.id baggage instead of starting a
+        # fresh, uncorrelated trace. Observation.end() (called from _end) detaches.
+        if obs is not None:
+            obs.attach()
 
     def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> Any:
         obs = self._runs.get(run_id)

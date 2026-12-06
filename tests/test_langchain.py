@@ -10,6 +10,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, Generation, LLMResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from softprobe import inject_trace_headers
 from softprobe.client import SoftprobeClient
 from softprobe.identity import resolve_run_identity
 from softprobe.langchain import CallbackHandler, _extract_usage
@@ -113,6 +114,82 @@ def test_langchain_chain_tool_generation_parenting() -> None:
     event_names = {e["name"] for e in by_name["calculator"]["events"]}
     assert "gen_ai.tool.message" in event_names
     assert handler.last_trace_id
+    client.shutdown()
+
+
+def test_tool_span_is_active_context_for_outbound_headers() -> None:
+    client, exporter = make_client()
+    handler = CallbackHandler(softprobe_client=client, session_id="sess-tool-prop")
+
+    chain_id = uuid4()
+    tool_id = uuid4()
+
+    handler.on_chain_start(
+        {"name": "agent", "id": ["agent"]},
+        {"input": "search"},
+        run_id=chain_id,
+        name="agent",
+    )
+    handler.on_tool_start(
+        {"name": "search_flights"},
+        '{"from":"SFO"}',
+        run_id=tool_id,
+        parent_run_id=chain_id,
+        name="search_flights",
+    )
+
+    # Simulate the tool body: inject outbound HTTP headers while the tool span is
+    # the active OTel context. They must carry the tool's trace, not a fresh one.
+    headers = inject_trace_headers({"x-custom": "1"})
+
+    handler.on_tool_end("{}", run_id=tool_id)
+    handler.on_chain_end({"output": "{}"}, run_id=chain_id)
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    tool_span = next(s for s in spans if s["name"] == "search_flights")
+    assert tool_span["observation_type"] == "tool"
+
+    # traceparent carries the tool span's trace_id (same trace as the root chain),
+    # and baggage carries the session id so the backend joins the same session.
+    assert handler.last_trace_id
+    assert handler.last_trace_id in headers.get("traceparent", "")
+    assert "sp.session.id=sess-tool-prop" in headers.get("baggage", "")
+    assert headers["x-custom"] == "1"
+    client.shutdown()
+
+
+def test_tool_inherits_parent_session_for_outbound_headers() -> None:
+    client, exporter = make_client()
+    handler = CallbackHandler(softprobe_client=client)  # no session_id fallback
+
+    chain_id = uuid4()
+    tool_id = uuid4()
+    handler.on_chain_start(
+        {"name": "agent", "id": ["agent"]},
+        {"input": "search"},
+        run_id=chain_id,
+        name="agent",
+        metadata={"configurable": {"thread_id": "chat-42"}},
+    )
+    handler.on_tool_start(
+        {"name": "search_flights"},
+        '{"from":"SFO"}',
+        run_id=tool_id,
+        parent_run_id=chain_id,
+        name="search_flights",  # no metadata -> no explicit session of its own
+    )
+    headers = inject_trace_headers({"x-custom": "1"})
+    handler.on_tool_end("{}", run_id=tool_id)
+    handler.on_chain_end({"output": "{}"}, run_id=chain_id)
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    tool_span = next(s for s in spans if s["name"] == "search_flights")
+    # tool span inherits the parent chain's session so outbound headers carry it
+    assert tool_span["attributes"].get("sp.session.id") == "chat-42"
+    assert "sp.session.id=chat-42" in headers.get("baggage", "")
+    assert handler.last_trace_id in headers.get("traceparent", "")
     client.shutdown()
 
 
