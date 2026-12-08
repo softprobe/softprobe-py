@@ -1,24 +1,37 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
-from softprobe.redaction import serialize_captured
+from softprobe.redaction import redact_value, serialize_captured
 from softprobe.types import Attributes
 
 
-def apply_metadata(attrs: Attributes, metadata: Mapping[str, Any] | None) -> None:
+def apply_metadata(
+    attrs: Attributes,
+    metadata: Mapping[str, Any] | None,
+    redact_keys: Sequence[str] = (),
+    placeholder: str = "[REDACTED]",
+) -> None:
     if not metadata:
         return
+    key_set = {key.lower() for key in redact_keys}
     for key, value in metadata.items():
         if value is None:
             continue
-        if isinstance(value, (str, int, float, bool)):
-            attrs[f"sp.metadata.{key}"] = value
+        attr_key = f"sp.metadata.{key}"
+        if str(key).lower() in key_set:
+            attrs[attr_key] = placeholder
+            continue
+        if isinstance(value, str):
+            redacted = redact_value(value, redact_keys, placeholder=placeholder)
+            attrs[attr_key] = redacted if isinstance(redacted, str) else str(redacted)
+        elif isinstance(value, (int, float, bool)):
+            attrs[attr_key] = value
         else:
-            serialized = serialize_captured(value, [])
+            serialized = serialize_captured(value, redact_keys, placeholder=placeholder)
             if serialized is not None:
-                attrs[f"sp.metadata.{key}"] = serialized
+                attrs[attr_key] = serialized
 
 
 def build_observation_attributes(
@@ -34,7 +47,7 @@ def build_observation_attributes(
     metadata: Mapping[str, Any] | None = None,
     version: str | None = None,
     trace_name: str | None = None,
-    redact_keys: list[str],
+    redact_keys: Sequence[str],
 ) -> Attributes:
     attrs: Attributes = dict(attributes or {})
     attrs["sp.observation.type"] = observation_type
@@ -51,7 +64,7 @@ def build_observation_attributes(
         attrs["sp.version"] = version
     if trace_name:
         attrs["sp.trace.name"] = trace_name
-    apply_metadata(attrs, metadata)
+    apply_metadata(attrs, metadata, redact_keys=redact_keys)
     serialized_input = serialize_captured(input, redact_keys)
     serialized_output = serialize_captured(output, redact_keys)
     if serialized_input is not None:
@@ -73,7 +86,7 @@ def build_generation_attributes(
     metadata: Mapping[str, Any] | None = None,
     version: str | None = None,
     trace_name: str | None = None,
-    redact_keys: list[str],
+    redact_keys: Sequence[str],
     model: str | None = None,
     response_model: str | None = None,
     provider: str | None = None,

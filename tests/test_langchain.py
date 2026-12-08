@@ -603,3 +603,271 @@ def test_usage_metadata_object_attribute_access_and_total_fallback() -> None:
     assert "gen_ai.usage.input_tokens" not in empty_attrs
     assert "gen_ai.usage.output_tokens" not in empty_attrs
     assert "gen_ai.usage.total_tokens" not in empty_attrs
+
+
+def test_tool_start_and_end_redact_json_string_secrets() -> None:
+    client, exporter = make_client()
+    handler = CallbackHandler(softprobe_client=client, session_id="sess-redact-lc")
+
+    chain_id = uuid4()
+    tool_id = uuid4()
+
+    handler.on_chain_start(
+        {"name": "RefundAgent", "id": ["RefundAgent"]},
+        {"input": "check refund", "password": "chain-dict-password"},
+        run_id=chain_id,
+        name="RefundAgent",
+    )
+    handler.on_tool_start(
+        {"name": "py_refund_check"},
+        '{"api_key": "sk-py-lc-secret", "order_id": "ord-1"}',
+        run_id=tool_id,
+        parent_run_id=chain_id,
+        name="py_refund_check",
+        metadata={"tool_call_id": "call_refund_1"},
+    )
+    handler.on_tool_end(
+        '{"password": "pw-tool-secret", "secret": "s-tool-secret", "token": "tok-tool-secret", "order_id": "ord-1"}',
+        run_id=tool_id,
+    )
+    handler.on_chain_end({"output": "done"}, run_id=chain_id)
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    by_name = {span["name"]: span for span in spans}
+
+    serialized_all = json.dumps(spans)
+    for leaked in (
+        "chain-dict-password",
+        "sk-py-lc-secret",
+        "pw-tool-secret",
+        "s-tool-secret",
+        "tok-tool-secret",
+    ):
+        assert leaked not in serialized_all
+
+    tool_span = by_name["py_refund_check"]
+    tool_attrs = tool_span["attributes"]
+    assert "[REDACTED]" in tool_attrs["sp.input"]
+    assert "ord-1" in tool_attrs["sp.input"]
+    parsed_input_str = json.loads(tool_attrs["sp.input"])
+    assert isinstance(parsed_input_str, str)
+    assert json.loads(parsed_input_str) == {
+        "api_key": "[REDACTED]",
+        "order_id": "ord-1",
+    }
+
+    parsed_output_str = json.loads(tool_attrs["sp.output"])
+    assert isinstance(parsed_output_str, str)
+    assert json.loads(parsed_output_str) == {
+        "password": "[REDACTED]",
+        "secret": "[REDACTED]",
+        "token": "[REDACTED]",
+        "order_id": "ord-1",
+    }
+
+    tool_event = next(e for e in tool_span["events"] if e["name"] == "gen_ai.tool.message")
+    event_content = json.loads(tool_event["attributes"]["content"])
+    assert json.loads(event_content["content"]) == {
+        "password": "[REDACTED]",
+        "secret": "[REDACTED]",
+        "token": "[REDACTED]",
+        "order_id": "ord-1",
+    }
+    client.shutdown()
+
+
+def test_tool_end_tool_message_redacts_json_string_content() -> None:
+    from langchain_core.messages import ToolMessage
+
+    client, exporter = make_client()
+    handler = CallbackHandler(softprobe_client=client)
+    tool_id = uuid4()
+
+    handler.on_tool_start(
+        {"name": "lookup_auth"},
+        '{"order_id": "ord-2"}',
+        run_id=tool_id,
+        name="lookup_auth",
+    )
+    handler.on_tool_end(
+        ToolMessage(
+            content='{"token": "tok-msg-secret", "authorization": "Bearer secret-jwt", "ok": true}',
+            tool_call_id="call_auth_1",
+        ),
+        run_id=tool_id,
+    )
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    serialized_all = json.dumps(spans)
+    assert "tok-msg-secret" not in serialized_all
+    assert "Bearer secret-jwt" not in serialized_all
+
+    tool_span = spans[0]
+    parsed_output = json.loads(tool_span["attributes"]["sp.output"])
+    assert json.loads(parsed_output["content"]) == {
+        "token": "[REDACTED]",
+        "authorization": "[REDACTED]",
+        "ok": True,
+    }
+    tool_event = next(e for e in tool_span["events"] if e["name"] == "gen_ai.tool.message")
+    event_payload = json.loads(tool_event["attributes"]["content"])
+    assert json.loads(event_payload["content"]["content"]) == {
+        "token": "[REDACTED]",
+        "authorization": "[REDACTED]",
+        "ok": True,
+    }
+    client.shutdown()
+
+
+def test_tool_preserves_malformed_json_and_plain_strings() -> None:
+    client, exporter = make_client()
+    handler = CallbackHandler(softprobe_client=client)
+    tool_id = uuid4()
+
+    malformed = '{"api_key": "not-closed'
+    handler.on_tool_start(
+        {"name": "raw_tool"},
+        malformed,
+        run_id=tool_id,
+        name="raw_tool",
+    )
+    handler.on_tool_end("plain response text", run_id=tool_id)
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    attrs = spans[0]["attributes"]
+    assert json.loads(attrs["sp.input"]) == malformed
+    assert json.loads(attrs["sp.output"]) == "plain response text"
+    client.shutdown()
+
+
+def test_langchain_metadata_and_chat_tool_calls_redact_json_secrets() -> None:
+    from langchain_core.messages import ToolMessage
+
+    client, exporter = make_client()
+    handler = CallbackHandler(
+        softprobe_client=client,
+        metadata={
+            "api_key": "sk-handler-meta-secret",
+            "meta_json": '{"token": "tok-handler-meta-json", "env": "test"}',
+        },
+    )
+
+    chain_id = uuid4()
+    llm_id = uuid4()
+
+    handler.on_chain_start(
+        {"name": "RefundAgent", "id": ["RefundAgent"]},
+        {"input": "refund"},
+        run_id=chain_id,
+        name="RefundAgent",
+        metadata={
+            "configurable": {"thread_id": "t-redact", "password": "pw-configurable-secret"},
+            "authorization": "Bearer chain-meta-jwt",
+        },
+    )
+
+    prompt_ai = AIMessage.model_construct(
+        content="",
+        tool_calls=[
+            {
+                "id": "call_prev_1",
+                "name": "py_refund_check",
+                "args": '{"api_key": "sk-prompt-tool-arg", "order_id": "ord-10"}',
+            }
+        ],
+    )
+    prompt_tool = ToolMessage(
+        content='{"secret": "s-prompt-tool-msg", "status": "ok"}',
+        tool_call_id="call_prev_1",
+    )
+    handler.on_chat_model_start(
+        {"id": ["ChatOpenAI"], "kwargs": {"model": "gpt-4o-mini"}},
+        [[HumanMessage(content="check"), prompt_ai, prompt_tool]],
+        run_id=llm_id,
+        parent_run_id=chain_id,
+        name="ChatOpenAI",
+        invocation_params={"model": "gpt-4o-mini"},
+        metadata={"token": "tok-llm-meta-secret"},
+    )
+
+    completion_ai = AIMessage.model_construct(
+        content="",
+        tool_calls=[
+            {
+                "id": "call_next_2",
+                "function": {
+                    "name": "issue_refund",
+                    "arguments": '{"password": "pw-completion-tool-arg", "order_id": "ord-10"}',
+                },
+            }
+        ],
+    )
+    handler.on_llm_end(
+        LLMResult(generations=[[ChatGeneration.model_construct(text="", message=completion_ai)]]),
+        run_id=llm_id,
+    )
+    handler.on_chain_end({"output": "ok"}, run_id=chain_id)
+
+    client.force_flush()
+    spans = normalize_readable_spans(list(exporter.get_finished_spans()))
+    dumped = json.dumps(spans)
+    for leaked in (
+        "sk-handler-meta-secret",
+        "tok-handler-meta-json",
+        "pw-configurable-secret",
+        "Bearer chain-meta-jwt",
+        "sk-prompt-tool-arg",
+        "s-prompt-tool-msg",
+        "tok-llm-meta-secret",
+        "pw-completion-tool-arg",
+    ):
+        assert leaked not in dumped
+
+    by_name = {span["name"]: span for span in spans}
+    agent_attrs = by_name["RefundAgent"]["attributes"]
+    assert agent_attrs["sp.metadata.api_key"] == "[REDACTED]"
+    assert agent_attrs["sp.metadata.authorization"] == "[REDACTED]"
+    assert json.loads(agent_attrs["sp.metadata.meta_json"]) == {
+        "token": "[REDACTED]",
+        "env": "test",
+    }
+    assert json.loads(agent_attrs["sp.metadata.configurable"]) == {
+        "thread_id": "t-redact",
+        "password": "[REDACTED]",
+    }
+
+    llm_span = by_name["ChatOpenAI"]
+    llm_attrs = llm_span["attributes"]
+    assert llm_attrs["sp.metadata.token"] == "[REDACTED]"
+    llm_input = json.loads(llm_attrs["sp.input"])
+    assert json.loads(llm_input["messages"][1]["tool_calls"][0]["arguments"]) == {
+        "api_key": "[REDACTED]",
+        "order_id": "ord-10",
+    }
+    assert json.loads(llm_input["messages"][2]["content"]) == {
+        "secret": "[REDACTED]",
+        "status": "ok",
+    }
+    llm_output = json.loads(llm_attrs["sp.output"])
+    assert json.loads(llm_output["generations"][0]["tool_calls"][0]["arguments"]) == {
+        "password": "[REDACTED]",
+        "order_id": "ord-10",
+    }
+
+    events_by_name = {e["name"]: e for e in llm_span["events"]}
+    prompt_evt = json.loads(events_by_name["gen_ai.content.prompt"]["attributes"]["content"])
+    assert json.loads(prompt_evt[1]["tool_calls"][0]["arguments"]) == {
+        "api_key": "[REDACTED]",
+        "order_id": "ord-10",
+    }
+    completion_evt = json.loads(
+        events_by_name["gen_ai.content.completion"]["attributes"]["content"]
+    )
+    assert json.loads(completion_evt[0]["tool_calls"][0]["arguments"]) == {
+        "password": "[REDACTED]",
+        "order_id": "ord-10",
+    }
+    client.shutdown()
