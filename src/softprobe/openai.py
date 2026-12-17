@@ -31,12 +31,15 @@ span. Execution spans are app-owned — wrap each tool run yourself::
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Awaitable, Mapping, MutableMapping
+from contextvars import ContextVar
+from inspect import isawaitable
 from types import SimpleNamespace
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from softprobe.client import SoftprobeClient
-from softprobe.observation import Generation
+from softprobe.observation import Generation, observation_scope
 from softprobe.tools import normalize_tool_calls, record_tool_calls, record_tool_definitions
 
 SOFTPROBE_KWARGS = frozenset(
@@ -176,6 +179,27 @@ def _provider_from_client(client: Any) -> str:
     return "openai"
 
 
+class _GenerationIds:
+    """Keep the last IDs per proxy and task so a concurrent call cannot replace them."""
+
+    def record(self, generation: Generation) -> None:
+        # Tasks inherit context values by reference. Copy on write and let
+        # discarded clients fall out of the map even in long-lived contexts.
+        previous = _last_ids.get()
+        current = previous.copy() if previous else WeakKeyDictionary()
+        current[self] = (generation.span_id, generation.trace_id)
+        _last_ids.set(current)
+
+    def get(self) -> tuple[str | None, str | None]:
+        current = _last_ids.get()
+        return current.get(self, (None, None)) if current else (None, None)
+
+
+_last_ids: ContextVar[WeakKeyDictionary[_GenerationIds, tuple[str, str]] | None] = ContextVar(
+    "softprobe_openai_generation_ids", default=None
+)
+
+
 def _trace_chat_completion(
     *,
     softprobe_client: SoftprobeClient,
@@ -184,7 +208,7 @@ def _trace_chat_completion(
     args: tuple[Any, ...],
     kwargs: MutableMapping[str, Any],
     defaults: Mapping[str, Any],
-    id_sink: MutableMapping[str, str] | None = None,
+    id_sink: _GenerationIds,
 ) -> Any:
     softprobe_args, openai_args = _split_kwargs(kwargs)
     if openai_args.get("stream"):
@@ -233,12 +257,8 @@ def _trace_chat_completion(
     )
     if tools is not None:
         record_tool_definitions(generation, tools)
-    if id_sink is not None:
-        id_sink["span_id"] = generation.span_id
-        id_sink["trace_id"] = generation.trace_id
 
-    try:
-        response = method(*args, **openai_args)
+    def record_response(response: Any) -> None:
         response_model = getattr(response, "model", None) or model
         response_id = getattr(response, "id", None)
         output = _completion_output(response)
@@ -258,9 +278,27 @@ def _trace_chat_completion(
             output=output,
             completion_event=output,
         )
+
+    async def await_response(pending: Awaitable[Any]) -> Any:
+        # Enter the scope in the task that awaits the result, including when
+        # create() and await run in different contexts.
+        with observation_scope(generation):
+            id_sink.record(generation)
+            resolved = await pending
+            record_response(resolved)
+            return resolved
+
+    try:
+        response = method(*args, **openai_args)
+        # Decorated SDK methods may return a coroutine from a regular function.
+        if isawaitable(response):
+            return await_response(response)
+        record_response(response)
+        id_sink.record(generation)
         generation.end()
         return response
     except Exception as exc:
+        id_sink.record(generation)
         generation.record_exception(exc)
         generation.end()
         raise
@@ -276,7 +314,11 @@ def observe_openai(
     tags: list[str] | None = None,
     release: str | None = None,
 ) -> Any:
-    """Return a proxied OpenAI client that traces chat.completions.create."""
+    """Trace non-streaming OpenAI and AsyncOpenAI chat completions.
+
+    Await async calls as usual. The last generation IDs are local to this
+    client and the current execution context.
+    """
 
     defaults = {
         "generation_name": generation_name,
@@ -285,7 +327,7 @@ def observe_openai(
         "tags": tags,
         "release": release,
     }
-    id_sink: dict[str, str] = {}
+    id_sink = _GenerationIds()
 
     class _CompletionsProxy:
         def __init__(self, wrapped: Any) -> None:
@@ -326,11 +368,11 @@ def observe_openai(
 
         @property
         def last_generation_span_id(self) -> str | None:
-            return id_sink.get("span_id")
+            return id_sink.get()[0]
 
         @property
         def last_generation_trace_id(self) -> str | None:
-            return id_sink.get("trace_id")
+            return id_sink.get()[1]
 
         def __getattr__(self, item: str) -> Any:
             return getattr(self._wrapped, item)

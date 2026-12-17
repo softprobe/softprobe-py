@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from types import SimpleNamespace
 
+import pytest
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from softprobe.client import SoftprobeClient
@@ -198,4 +201,83 @@ def test_observe_openai_records_tools_and_tool_calls() -> None:
     assert attrs["sp.tool.call_ids"] == ["call_lookup_1"]
     assert attrs["gen_ai.response.finish_reasons"] == ["tool_calls"]
     assert "tools" in attrs["sp.input"]
+    client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_observe_openai_waits_for_async_response() -> None:
+    client, exporter = make_client()
+    response = FakeCompletions().create()
+
+    async def complete(**kwargs):
+        assert not exporter.get_finished_spans()
+        assert "session_id" not in kwargs
+        return response
+
+    provider = FakeOpenAI()
+    # The SDK decorates create, so even a synchronous method can return a coroutine.
+    provider.chat.completions.create = lambda **kwargs: complete(**kwargs)
+    wrapped = observe_openai(provider, softprobe_client=client)
+    result = await wrapped.chat.completions.create(model="gpt-4o-mini", session_id="async")
+    assert result is response
+    (span,) = normalize_readable_spans(list(exporter.get_finished_spans()))
+    attrs = span["attributes"]
+    assert attrs["sp.session.id"] == "async"
+    assert attrs["gen_ai.response.id"] == response.id
+    assert attrs["gen_ai.usage.total_tokens"] == 11
+    assert attrs["gen_ai.response.finish_reasons"] == ["stop"]
+    assert json.loads(attrs["sp.output"])["content"] == "2"
+
+    current_id = wrapped.last_generation_span_id
+    assert current_id is not None
+    other = observe_openai(FakeOpenAI(), softprobe_client=client)
+    assert other.last_generation_span_id is None
+    other.chat.completions.create(model="gpt-4o-mini")
+    assert other.last_generation_span_id is not None
+    assert other.last_generation_span_id != current_id
+    assert wrapped.last_generation_span_id == current_id
+    client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RuntimeError("provider down"), asyncio.CancelledError()])
+async def test_observe_openai_closes_async_span_on_error(error: BaseException) -> None:
+    client, exporter = make_client()
+
+    async def fail(**kwargs):
+        raise error
+
+    provider = FakeOpenAI()
+    provider.chat.completions.create = fail
+    wrapped = observe_openai(provider, softprobe_client=client)
+    with pytest.raises(type(error)) as raised:
+        await wrapped.chat.completions.create(model="gpt-4o-mini")
+    assert raised.value is error
+    (span,) = normalize_readable_spans(list(exporter.get_finished_spans()))
+    assert span["status_code"] == "ERROR"
+    assert sum(event["name"] == "exception" for event in span["events"]) == 1
+    client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_observe_openai_keeps_generation_ids_local_to_task() -> None:
+    client, exporter = make_client()
+
+    async def complete(**kwargs):
+        await asyncio.sleep(0)
+        return FakeCompletions().create(**kwargs)
+
+    provider = FakeOpenAI()
+    provider.chat.completions.create = complete
+    wrapped = observe_openai(provider, softprobe_client=client)
+
+    async def worker(name: str):
+        await wrapped.chat.completions.create(name=name, model="gpt-4o-mini")
+        await asyncio.sleep(0)
+        return wrapped.last_generation_span_id, wrapped.last_generation_trace_id
+
+    names = ["first", "second"]
+    ids = await asyncio.gather(*(worker(name) for name in names))
+    spans = {span.name: span.get_span_context() for span in exporter.get_finished_spans()}
+    assert ids == [(f"{spans[n].span_id:016x}", f"{spans[n].trace_id:032x}") for n in names]
     client.shutdown()
