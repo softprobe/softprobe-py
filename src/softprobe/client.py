@@ -23,6 +23,7 @@ from opentelemetry.util.types import Attributes as OtelAttributes
 
 from softprobe.config import (
     DEFAULT_THELAKE_BASE_URL,
+    _default_score_base_url,
     MissingSoftprobeCredentialsError,
     as_non_empty_string,
     derive_otlp_endpoint,
@@ -145,7 +146,7 @@ class SoftprobeClient:
         self,
         *,
         ingestion_key: str | None = None,
-        base_url: str = DEFAULT_THELAKE_BASE_URL,
+        base_url: str | None = None,
         otlp_endpoint: str | None = None,
         otlp: Mapping[str, Any] | None = None,
         resource_attributes: Mapping[str, Any] | None = None,
@@ -167,9 +168,6 @@ class SoftprobeClient:
         key = (ingestion_key or "").strip()
         if not key:
             raise ValueError("ingestion_key is required")
-        if not base_url or not base_url.strip():
-            raise ValueError("base_url is required")
-        base_url = base_url.strip()
         otlp_options = otlp or {}
         generic_endpoint = as_non_empty_string(otlp_options.get("endpoint"))
         traces_endpoint = as_non_empty_string(
@@ -180,6 +178,11 @@ class SoftprobeClient:
             or as_non_empty_string(otlp_endpoint)
             or derive_otlp_endpoint(generic_endpoint or DEFAULT_THELAKE_BASE_URL)
         )
+        if base_url is None:
+            base_url = _default_score_base_url(resolved_otlp)
+        if not base_url.strip():
+            raise ValueError("base_url is required")
+        base_url = base_url.strip()
         validate_otlp_protocol(otlp_options.get("protocol"))
         if span_exporter is None and not resolved_otlp:
             raise ValueError("otlp_endpoint is required")
@@ -243,8 +246,6 @@ class SoftprobeClient:
         explicit_base_url = overrides.get("base_url")
         if explicit_base_url:
             source["SOFTPROBE_BASE_URL"] = explicit_base_url
-        else:
-            source.setdefault("SOFTPROBE_BASE_URL", DEFAULT_THELAKE_BASE_URL)
         if explicit_key:
             source["INGESTION_KEY"] = explicit_key
         cfg = resolve_softprobe_config_from_env(source)
@@ -294,7 +295,7 @@ class SoftprobeClient:
             attributes["deployment.environment.name"] = overrides["environment"]
         kwargs: dict[str, Any] = {
             "ingestion_key": explicit_key or cfg["ingestion_key"],
-            "base_url": cfg["base_url"],
+            "base_url": as_non_empty_string(source.get("SOFTPROBE_BASE_URL")) or _default_score_base_url(resolved_endpoint),
             "otlp_endpoint": resolved_endpoint,
             "otlp": otlp_options,
             "resource_attributes": attributes,

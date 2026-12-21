@@ -75,7 +75,7 @@ class HttpScoreTransport(ScoreTransport):
         headers: Mapping[str, str],
         timeout_ms: int,
     ) -> None:
-        self._url = f"{base_url.rstrip('/')}/v1/llm/scores"
+        self._url = f"{base_url.rstrip('/')}/v1/scores"
         self._ingestion_key = ingestion_key
         self._headers = dict(headers)
         self._timeout_s = timeout_ms / 1000.0

@@ -44,9 +44,9 @@ def test_resolve_softprobe_config_from_env_all_keys() -> None:
 
 def test_resolve_softprobe_config_from_standard_otel_environment() -> None:
     cfg = resolve_softprobe_config_from_env({
-        "SOFTPROBE_BASE_URL": "https://explorer-staging.softprobe.ai/api/thelake",
+        "SOFTPROBE_BASE_URL": "https://blackbox-ingest-staging.softprobe.ai",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.example/base",
-        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
         "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer common,x-common=yes",
         "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=Bearer staging,x-traces=yes",
         "OTEL_EXPORTER_OTLP_PROTOCOL": "grpc",
@@ -57,11 +57,11 @@ def test_resolve_softprobe_config_from_standard_otel_environment() -> None:
 
     assert cfg is not None
     assert cfg["ingestion_key"] == "staging"
-    assert cfg["base_url"] == "https://explorer-staging.softprobe.ai/api/thelake"
-    assert cfg["otlp_endpoint"] == "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["base_url"] == "https://blackbox-ingest-staging.softprobe.ai"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
     assert cfg["otlp"] == {
         "endpoint": "https://collector.example/base",
-        "traces_endpoint": "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+        "traces_endpoint": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
         "protocol": "http/protobuf",
         "headers": {
             "authorization": "Bearer staging",
@@ -79,7 +79,7 @@ def test_resolve_softprobe_config_from_standard_otel_environment() -> None:
 
 def test_resolve_generic_otel_endpoint_appends_trace_path() -> None:
     cfg = resolve_softprobe_config_from_env({
-        "SOFTPROBE_BASE_URL": "https://explorer-staging.softprobe.ai/api/thelake",
+        "SOFTPROBE_BASE_URL": "https://blackbox-ingest-staging.softprobe.ai",
         "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.example/base",
         "OTEL_EXPORTER_OTLP_HEADERS": "Authorization=Bearer staging,x-common=yes",
     })
@@ -92,8 +92,8 @@ def test_resolve_softprobe_config_from_env_ingestion_key_uses_defaults() -> None
     assert resolve_softprobe_config_from_env({}) is None
     cfg = resolve_softprobe_config_from_env({"INGESTION_KEY": "pk"})
     assert cfg is not None
-    assert cfg["base_url"] == "https://explorer.softprobe.ai/api/thelake"
-    assert cfg["otlp_endpoint"] == "https://explorer.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["base_url"] == "https://blackbox-ingest.softprobe.ai"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest.softprobe.ai/v1/traces"
 
 
 def test_score_base_url_does_not_change_default_trace_endpoint() -> None:
@@ -103,21 +103,21 @@ def test_score_base_url_does_not_change_default_trace_endpoint() -> None:
     })
     assert cfg is not None
     assert cfg["base_url"] == "https://scores.example.test/api"
-    assert cfg["otlp_endpoint"] == "https://explorer.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest.softprobe.ai/v1/traces"
 
 
 def test_resolve_softprobe_config_from_env_otel_without_api_base() -> None:
     cfg = resolve_softprobe_config_from_env({
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":
-            "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+            "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
         "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "Authorization=Bearer staging-key",
         "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL": "http/protobuf",
         "OTEL_RESOURCE_ATTRIBUTES": "deployment.environment.name=staging",
     })
     assert cfg is not None
     assert cfg["ingestion_key"] == "staging-key"
-    assert cfg["base_url"] == "https://explorer.softprobe.ai/api/thelake"
-    assert cfg["otlp_endpoint"] == "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["base_url"] == "https://blackbox-ingest-staging.softprobe.ai"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
     assert cfg["resource_attributes"] == {"deployment.environment.name": "staging"}
 
 
@@ -125,11 +125,11 @@ def test_resolve_softprobe_config_from_env_ingestion_key_directly() -> None:
     cfg = resolve_softprobe_config_from_env({
         "INGESTION_KEY": "staging-key",
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":
-            "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+            "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
     })
     assert cfg is not None
     assert cfg["ingestion_key"] == "staging-key"
-    assert cfg["otlp_endpoint"] == "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
 
 def test_resolve_softprobe_config_from_mapping_validates() -> None:
     with pytest.raises(MissingSoftprobeCredentialsError):
@@ -160,7 +160,7 @@ def test_resolve_softprobe_config_from_mapping_accepts_ingestion_and_otlp_option
         "base_url": "https://scores.example.test/api",
         "otlp": {
             "endpoint": "https://collector.example/base",
-            "traces_endpoint": "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+            "traces_endpoint": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
             "protocol": "http/protobuf",
             "headers": {"x-direct": "yes"},
         },
@@ -169,10 +169,10 @@ def test_resolve_softprobe_config_from_mapping_accepts_ingestion_and_otlp_option
 
     assert cfg["ingestion_key"] == "staging-key"
     assert cfg["base_url"] == "https://scores.example.test/api"
-    assert cfg["otlp_endpoint"] == "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
     assert cfg["otlp"] == {
         "endpoint": "https://collector.example/base",
-        "traces_endpoint": "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+        "traces_endpoint": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
         "protocol": "http/protobuf",
         "headers": {"x-direct": "yes"},
     }
@@ -184,18 +184,18 @@ def test_resolve_softprobe_config_from_mapping_needs_no_second_api_base() -> Non
         "ingestion_key": "staging-key",
         "otlp": {
             "traces_endpoint":
-                "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+                "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
             "protocol": "http/protobuf",
         },
     })
-    assert cfg["base_url"] == "https://explorer.softprobe.ai/api/thelake"
-    assert cfg["otlp_endpoint"] == "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["base_url"] == "https://blackbox-ingest-staging.softprobe.ai"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
 
 
 def test_resolve_softprobe_config_from_mapping_defaults_to_production_endpoint() -> None:
     cfg = resolve_softprobe_config_from_mapping({"ingestion_key": "pk"})
-    assert cfg["base_url"] == "https://explorer.softprobe.ai/api/thelake"
-    assert cfg["otlp_endpoint"] == "https://explorer.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["base_url"] == "https://blackbox-ingest.softprobe.ai"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest.softprobe.ai/v1/traces"
 
 
 def test_mapping_score_base_url_does_not_change_default_trace_endpoint() -> None:
@@ -204,7 +204,7 @@ def test_mapping_score_base_url_does_not_change_default_trace_endpoint() -> None
         "base_url": "https://scores.example.test/api",
     })
     assert cfg["base_url"] == "https://scores.example.test/api"
-    assert cfg["otlp_endpoint"] == "https://explorer.softprobe.ai/api/thelake/v1/traces"
+    assert cfg["otlp_endpoint"] == "https://blackbox-ingest.softprobe.ai/v1/traces"
 
 
 def test_resolve_softprobe_config_from_mapping_rejects_blank_api_base() -> None:
@@ -281,7 +281,7 @@ def test_from_env_exports_standard_otel_settings_without_softprobe_base_url(
     monkeypatch.delenv("SOFTPROBE_BASE_URL", raising=False)
     monkeypatch.setenv(
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+        "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
     )
     monkeypatch.setenv(
         "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
@@ -297,7 +297,7 @@ def test_from_env_exports_standard_otel_settings_without_softprobe_base_url(
     client.force_flush()
 
     assert captured["endpoint"] == (
-        "https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+        "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
     )
     assert captured["headers"]["Authorization"] == "Bearer staging-key"
     assert captured["resource_attributes"]["deployment.environment.name"] == "staging"
