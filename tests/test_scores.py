@@ -90,7 +90,7 @@ def test_http_score_transport_success(monkeypatch: pytest.MonkeyPatch) -> None:
         def read(self): return b"{}"
 
     def mock_urlopen(req, timeout):
-        assert req.full_url == "http://example.com/v1/llm/scores"
+        assert req.full_url == "http://example.com/v1/scores"
         assert req.method == "POST"
         assert req.get_header("Authorization") == "Bearer test_key"
         assert req.get_header("X-test") == "foo"

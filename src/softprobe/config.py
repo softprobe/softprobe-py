@@ -4,7 +4,13 @@ import os
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-DEFAULT_THELAKE_BASE_URL = "https://explorer.softprobe.ai/api/thelake"
+DEFAULT_THELAKE_BASE_URL = "https://blackbox-ingest.softprobe.ai"
+
+
+def _default_ingest_base_url(environment: str | None) -> str:
+    if environment == "staging":
+        return "https://blackbox-ingest-staging.softprobe.ai"
+    return DEFAULT_THELAKE_BASE_URL
 
 
 class ResolvedSoftprobeConfig(TypedDict, total=False):
@@ -84,7 +90,7 @@ def validate_otlp_protocol(value: Any) -> str:
     return protocol
 
 
-def _resolve_otlp(source: Mapping[str, str | None]) -> dict[str, Any]:
+def _resolve_otlp(source: Mapping[str, str | None], default_base_url: str) -> dict[str, Any]:
     endpoint = as_non_empty_string(source.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
     traces_endpoint = as_non_empty_string(
         source.get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
@@ -100,7 +106,7 @@ def _resolve_otlp(source: Mapping[str, str | None]) -> dict[str, Any]:
     resolved_endpoint = (
         traces_endpoint
         or (derive_otlp_endpoint(endpoint) if endpoint else None)
-        or derive_otlp_endpoint(DEFAULT_THELAKE_BASE_URL)
+        or derive_otlp_endpoint(default_base_url)
     )
     otlp: dict[str, Any] = {
         "traces_endpoint": resolved_endpoint,
@@ -141,7 +147,6 @@ def resolve_softprobe_config_from_env(
     base_url = as_non_empty_string(source.get("SOFTPROBE_BASE_URL"))
     if not ingestion_key:
         return None
-    base_url = base_url or DEFAULT_THELAKE_BASE_URL
 
     attributes = _parse_key_value_list(source.get("OTEL_RESOURCE_ATTRIBUTES"))
     service_name = (
@@ -161,7 +166,9 @@ def resolve_softprobe_config_from_env(
         as_non_empty_string(attributes.get("deployment.environment.name"))
         or as_non_empty_string(source.get("SOFTPROBE_ENVIRONMENT"))
     )
-    otlp = _resolve_otlp(source)
+    default_base_url = _default_ingest_base_url(environment)
+    base_url = base_url or default_base_url
+    otlp = _resolve_otlp(source, default_base_url)
     config: ResolvedSoftprobeConfig = {
         "ingestion_key": ingestion_key,
         "base_url": base_url,
@@ -187,13 +194,20 @@ def resolve_softprobe_config_from_mapping(
     raw: Mapping[str, Any],
 ) -> ResolvedSoftprobeConfig:
     ingestion_key = as_non_empty_string(raw.get("ingestion_key"))
+    attributes = _resource_attributes(
+        raw.get("resource_attributes") or raw.get("resourceAttributes")
+    )
+    environment = as_non_empty_string(raw.get("environment"))
+    default_base_url = _default_ingest_base_url(
+        as_non_empty_string(attributes.get("deployment.environment.name")) or environment
+    )
     raw_base_url = (
         raw.get("base_url")
         if raw.get("base_url") is not None
         else raw.get("baseUrl")
     )
     base_url = (
-        DEFAULT_THELAKE_BASE_URL
+        default_base_url
         if raw_base_url is None
         else as_non_empty_string(raw_base_url)
     )
@@ -218,7 +232,7 @@ def resolve_softprobe_config_from_mapping(
     resolved_endpoint = (
         traces_endpoint
         or legacy_endpoint
-        or derive_otlp_endpoint(endpoint or DEFAULT_THELAKE_BASE_URL)
+        or derive_otlp_endpoint(endpoint or default_base_url)
     )
     protocol = validate_otlp_protocol(otlp_values.get("protocol"))
     extra_headers = otlp_values.get("headers")
@@ -236,10 +250,6 @@ def resolve_softprobe_config_from_mapping(
     if headers:
         otlp["headers"] = headers
 
-    attributes = _resource_attributes(
-        raw.get("resource_attributes") or raw.get("resourceAttributes")
-    )
-    environment = as_non_empty_string(raw.get("environment"))
     service_name = as_non_empty_string(
         raw.get("service_name") or raw.get("serviceName")
     ) or as_non_empty_string(attributes.get("service.name"))

@@ -21,7 +21,7 @@ See [`examples/README.md`](examples/README.md).
 
 ```bash
 export INGESTION_KEY="<Ingestion Key>"
-export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://explorer-staging.softprobe.ai/api/thelake/v1/traces"
+export OTEL_EXPORTER_OTLP_TRACES_ENDPOINT="https://blackbox-ingest-staging.softprobe.ai/v1/traces"
 export OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Bearer ${INGESTION_KEY}"
 export OTEL_EXPORTER_OTLP_TRACES_PROTOCOL="http/protobuf"
 export OTEL_RESOURCE_ATTRIBUTES="deployment.environment.name=staging"
@@ -35,7 +35,7 @@ export. Without an OTLP endpoint, the SDK uses the production trace URL. You can
 pass the trace settings directly:
 
 Without a custom endpoint, the SDK exports traces to
-`https://explorer.softprobe.ai/api/thelake/v1/traces`.
+`https://blackbox-ingest.softprobe.ai/v1/traces`.
 
 ```python
 import os
@@ -45,7 +45,7 @@ from softprobe import SoftprobeClient
 client = SoftprobeClient(
     ingestion_key=os.environ["INGESTION_KEY"],
     otlp={
-        "traces_endpoint": "https://explorer-staging.softprobe.ai/api/thelake/v1/traces",
+        "traces_endpoint": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
         "protocol": "http/protobuf",
     },
     resource_attributes={"deployment.environment.name": "staging"},

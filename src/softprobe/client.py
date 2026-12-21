@@ -22,7 +22,7 @@ from opentelemetry.util._decorator import _agnosticcontextmanager
 from opentelemetry.util.types import Attributes as OtelAttributes
 
 from softprobe.config import (
-    DEFAULT_THELAKE_BASE_URL,
+    _default_ingest_base_url,
     MissingSoftprobeCredentialsError,
     as_non_empty_string,
     derive_otlp_endpoint,
@@ -145,7 +145,7 @@ class SoftprobeClient:
         self,
         *,
         ingestion_key: str | None = None,
-        base_url: str = DEFAULT_THELAKE_BASE_URL,
+        base_url: str | None = None,
         otlp_endpoint: str | None = None,
         otlp: Mapping[str, Any] | None = None,
         resource_attributes: Mapping[str, Any] | None = None,
@@ -167,7 +167,11 @@ class SoftprobeClient:
         key = (ingestion_key or "").strip()
         if not key:
             raise ValueError("ingestion_key is required")
-        if not base_url or not base_url.strip():
+        tagged_environment = as_non_empty_string((resource_attributes or {}).get("deployment.environment.name"))
+        default_base_url = _default_ingest_base_url(tagged_environment or environment)
+        if base_url is None:
+            base_url = default_base_url
+        if not base_url.strip():
             raise ValueError("base_url is required")
         base_url = base_url.strip()
         otlp_options = otlp or {}
@@ -178,7 +182,7 @@ class SoftprobeClient:
         resolved_otlp = (
             traces_endpoint
             or as_non_empty_string(otlp_endpoint)
-            or derive_otlp_endpoint(generic_endpoint or DEFAULT_THELAKE_BASE_URL)
+            or derive_otlp_endpoint(generic_endpoint or default_base_url)
         )
         validate_otlp_protocol(otlp_options.get("protocol"))
         if span_exporter is None and not resolved_otlp:
@@ -243,8 +247,6 @@ class SoftprobeClient:
         explicit_base_url = overrides.get("base_url")
         if explicit_base_url:
             source["SOFTPROBE_BASE_URL"] = explicit_base_url
-        else:
-            source.setdefault("SOFTPROBE_BASE_URL", DEFAULT_THELAKE_BASE_URL)
         if explicit_key:
             source["INGESTION_KEY"] = explicit_key
         cfg = resolve_softprobe_config_from_env(source)
