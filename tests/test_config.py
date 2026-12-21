@@ -188,7 +188,7 @@ def test_resolve_softprobe_config_from_mapping_needs_no_second_api_base() -> Non
             "protocol": "http/protobuf",
         },
     })
-    assert cfg["base_url"] == "https://blackbox-ingest.softprobe.ai"
+    assert cfg["base_url"] == "https://blackbox-ingest-staging.softprobe.ai"
     assert cfg["otlp_endpoint"] == "https://blackbox-ingest-staging.softprobe.ai/v1/traces"
 
 
