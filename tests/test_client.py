@@ -78,7 +78,7 @@ def test_score_base_url_does_not_change_trace_endpoint(monkeypatch: pytest.Monke
         base_url="https://scores.example.test/api",
         use_simple_processor=True,
     )
-    assert captured["endpoint"] == "https://blackbox-ingest.softprobe.ai/v1/traces"
+    assert captured["endpoint"] == "https://blackbox.softprobe.ai/v1/traces"
     client.shutdown()
 
 
@@ -87,7 +87,7 @@ def test_accepts_ingestion_key_otlp_options_and_resource_attributes() -> None:
     client = SoftprobeClient(
         ingestion_key="staging-key",
         otlp={
-            "traces_endpoint": "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
+            "traces_endpoint": "https://blackbox-staging.softprobe.ai/v1/traces",
             "protocol": "http/protobuf",
             "headers": {"x-direct": "yes"},
         },

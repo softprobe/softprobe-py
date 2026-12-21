@@ -4,11 +4,11 @@ import os
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-DEFAULT_THELAKE_BASE_URL = "https://blackbox-ingest.softprobe.ai"
+DEFAULT_THELAKE_BASE_URL = "https://blackbox.softprobe.ai"
 
 
 def _default_score_base_url(traces_endpoint: str) -> str:
-    staging_origin = "https://blackbox-ingest-staging.softprobe.ai"
+    staging_origin = "https://blackbox-staging.softprobe.ai"
     if traces_endpoint.startswith(f"{staging_origin}/"):
         return staging_origin
     return DEFAULT_THELAKE_BASE_URL
