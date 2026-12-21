@@ -311,7 +311,7 @@ def test_auto_instrument_from_standard_otel_env_without_base_url(monkeypatch) ->
     monkeypatch.delenv("INGESTION_KEY", raising=False)
     monkeypatch.setenv(
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
-        "https://blackbox-ingest-staging.softprobe.ai/v1/traces",
+        "https://blackbox-staging.softprobe.ai/v1/traces",
     )
     monkeypatch.setenv(
         "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
@@ -328,7 +328,7 @@ def test_auto_instrument_from_standard_otel_env_without_base_url(monkeypatch) ->
         return SoftprobeClient(
             ingestion_key="staging-key",
             base_url="https://blackbox.softprobe.ai",
-            otlp_endpoint="https://blackbox-ingest-staging.softprobe.ai/v1/traces",
+            otlp_endpoint="https://blackbox-staging.softprobe.ai/v1/traces",
             span_exporter=exporter,
             score_transport=MemoryScoreTransport(),
             use_simple_processor=True,
